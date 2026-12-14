@@ -73,7 +73,7 @@ Today every real panel change restarts Home Assistant: adding or removing an add
   - `banned (403: this address is in /config/ip_bans.yaml)`;
   - `unreachable (<reason>)`.
 
-  A success clears a `banned` marker, but never a `rejected` one (D9).
+  A success clears a `banned` marker, but never a `rejected` one (D9). `check` is the one path that still sends the token while a `rejected` marker is set: it is the user's explicit test, and each such check against a token HA rejects is one more failed login in HA's log and counter (D11).
 
 **All four subcommands require root (review 3).** Each one first tests access to `$SNAP_COMMON/ha-api`. When the effective uid is not 0, or the access test fails with EACCES/EPERM, the command fails with `api-token needs root: run it with sudo` and exits 1. It never prints `not set` because it could not read the file. Only `ENOENT` means «not set».
 
@@ -131,14 +131,14 @@ The response body is read up to 64 KiB and dropped.
 | # | Condition (checked in this order) | If it fails |
 |---|---|---|
 | 1 | not `ingress sync --force` | restart, without a reason line (the user asked for it) |
-| 2 | this reconcile did not create, recreate or start HA's container (D8c) | `…; restarting Home Assistant (it was just started; a reload could race its own setup)` |
+| 2 | this reconcile did not create, recreate or start HA's container, and HA's own reconcile did not error (D8c) | `…; restarting Home Assistant (it was just started; a reload could race its own setup)` |
 | 3 | a token is stored | `…; restarting Home Assistant (no HA API token: see "Panel changes without a restart" in the README)` |
 | 4 | no marker (D9) | rejected: `…; restarting Home Assistant (the HA API token was rejected on <date>; store a new one with: sudo home-assistant.api-token set)`. Banned: `…; restarting Home Assistant (HA banned this address on <date>: remove it from /config/ip_bans.yaml, restart HA, then run: sudo home-assistant.api-token check)` |
 | 5 | the installed hass_ingress manifest version parses and is ≥ 1.4.0 | `…; restarting Home Assistant (hass_ingress <v or "version unknown"> has no verified reload; 1.4.0 or later does)` |
-| 6 | `Discover` and `State` succeed and the state is `RUNNING` (D8c) | `…; restarting Home Assistant (Home Assistant is <STATE>, not RUNNING)`, or the row-7 reason for the outcome of these requests |
+| 6 | `Discover` and `State` succeed and the state is `RUNNING` (D8c) | `…; restarting Home Assistant (Home Assistant is <STATE>, not RUNNING)`, or the row-7 reason for the outcome of these requests. **The markers are written here exactly as in row 7:** a 401 on `State` writes `rejected` and a 403 writes `banned`, so a wrong or revoked token is caught by the readiness request before the service call is ever sent |
 | 7 | `CallService("ingress", "reload")` answers 2xx | the reason by outcome: <br>• 400 → `ingress.reload is not available yet (hass_ingress not loaded)` <br>• 401 → `the HA API token was rejected (401); store a new one with: sudo home-assistant.api-token set`, and a `rejected` marker is written <br>• 403 → `HA has banned this address (403); remove it from /config/ip_bans.yaml and restart HA`, and a `banned` marker is written <br>• 503 → `Home Assistant is stopping` <br>• timeout, refused or not-HTTP → `Home Assistant API not reachable (<short Go error>)` <br>• anything else → `Home Assistant answered <code>` |
 
-**D8-result. `applyIngress` returns a three-state result, `ingressNone`, `ingressReloaded` or `ingressRestarted` (review 4).** It replaces `restarted bool`. On success it prints `Reloaded <n> ingress panel(s) without restarting Home Assistant.` and returns `ingressReloaded`. `runIngress` prints «panels unchanged; Home Assistant not restarted» only for `ingressNone` (today `ingress.go:47-48` prints it for every false). `reconcileSet` takes no new action on the result: the reload or restart message has already been printed. HA's reconcile action from `reconcile.Set` is passed into `applyIngress` for row 2. `ingress sync` passes `none`, since it does not reconcile.
+**D8-result. `applyIngress` returns a three-state result, `ingressNone`, `ingressReloaded` or `ingressRestarted` (review 4).** It replaces `restarted bool`. On success it prints `Reloaded <n> ingress panel(s) without restarting Home Assistant.` and returns `ingressReloaded`. `runIngress` prints «panels unchanged; Home Assistant not restarted» only for `ingressNone` (today `ingress.go:47-48` prints it for every false). `reconcileSet` takes no new action on the result: the reload or restart message has already been printed. HA's reconcile result from `reconcile.Set` (its action and its error) is passed into `applyIngress` for row 2. `ingress sync` passes `none`, since it does not reconcile.
 
 *Reason:* each row is a case the facts above show a reload cannot be trusted to handle:
 - Row 1: `--force` is the repair hatch (W-13 D7), for when the sidebar does not match the file, possibly because a reload did not take. It must stay a real restart.
@@ -153,7 +153,7 @@ The response body is read up to 64 KiB and dropped.
 **D8b. UI and agent mode are not special cases either.** A reload in those modes ignores the YAML, and so does a restart. The existing mode warning (`ingressmode.go`) already tells the user, and the reload at least spares them a useless restart. *Reason:* same outcome as today, minus the outage.
 
 **D8c. Reload only into a settled HA; otherwise restart. No retry, no wait.** Two guards close the boot race (review 9, from code). Each one alone would leave a gap:
-- **Row 2.** When this same reconcile created, recreated or started HA's container, the launcher restarts as today, without calling HA. This happens when the pre-swap write failed or HA was stopped.
+- **Row 2.** When this same reconcile created, recreated or started HA's container, the launcher restarts as today, without calling HA. This happens when the pre-swap write failed or HA was stopped. **An HA reconcile that returned an error counts as «just started» too** (review round 2): the container may be half-created or restarting, so the panel change restarts.
 - **Row 6.** Before the reload, an authenticated `GET /api/config` must report `state: RUNNING`. Every other state restarts. This covers an HA that docker's restart policy brought up at boot while the daemon was reconciling (reconcile then reports `none`), and an `ingress sync` typed during a boot.
 
 `RUNNING` comes after integration setup, verified in HA 2026.12.2:
@@ -197,6 +197,7 @@ The race is not reproduced on a device. The design is safe whether or not it hap
 - What the two markers mean and how to clear them:
   - `rejected`: run `api-token set` with a valid admin token.
   - `banned`: remove the address from `/config/ip_bans.yaml`, restart HA, then run `sudo home-assistant.api-token check`.
+  - `check` still sends the token while a `rejected` marker is set. Each check with a token HA rejects counts as one more failed login (and one more «Login attempt failed» notification), so do not loop it.
 
 `README.md:25` is corrected: HA restarts on panel changes unless a token is set. *Reason:* the trade-off is Joachim's call per box, and the README is where a user makes it.
 
@@ -235,7 +236,7 @@ Also not in W-15:
   - **Sentinel scan:** across every case, the token string is absent from every error and outcome text.
 - **T3 Decision** (pure). `reloadDecision(force, haAction, tokenState, marker, manifestVersion)` is checked for:
   - force;
-  - HA action `created`, `recreated` and `started` (restart) versus `none` (go on);
+  - HA action `created`, `recreated` and `started` (restart), an HA reconcile error (restart) versus `none` without error (go on);
   - no token;
   - each marker kind;
   - version 1.3.2, 1.4.0, 1.5.0b1, `""` and garbage.
@@ -248,7 +249,8 @@ Also not in W-15:
   - 401 → a `rejected` marker, and the next call sends no request.
   - 403 → a `banned` marker with the ip_bans line, and the next call sends no request.
   - `State` answers `STARTING` → restart, and no service call is sent.
-  - HA action `created` → restart, and no request is sent at all.
+  - `State` answers 401 → restart, a `rejected` marker is written and no service call is sent; the next call sends no request at all. `State` answers 403 → the same with a `banned` marker.
+  - HA action `created`, or HA's reconcile errored → restart, and no request is sent at all.
   - `--force` → restart, and the client is not called.
   - The include-only path is routed through `reloadOrRestart`.
   - `preSwapIngress` never calls the client.
@@ -291,6 +293,8 @@ Also not in W-15:
 - **M18** `STARTING` is accepted as ready → T3, T4.
 - **M19** Discovery has no timeout, or tries https after a refused connection → T2.
 - **M20** `check` clears a `rejected` marker on 200 → T7.
+- **M21** A 401 or 403 on the `State` request restarts without writing the marker → T4 (S7 depends on it).
+- **M22** An HA reconcile error is treated as «not started» → T3, T4.
 
 ## Device acceptance on lav918
 
@@ -366,3 +370,12 @@ None for Joachim. D12 records the controller's ruling on review finding 1.
 | U2 | snapd keeping a rejected set | D2b | Verified in snapd source (`hooks.go:194-202`, `hookmgr.go:510-537`, `configstate.go:125`) |
 | U3 | HA's listen timing during boot | D8c | Made safe regardless (two guards); RUNNING's ordering verified in `runner.py`/`core.py` |
 | A | S5's checks must use the agent's own HA access | acceptance preamble, S5 | Via the HA-LAV918 MCP server, never the stored token |
+
+## Review round 2 (re-review of 9e0cf53, slot 2: approve with changes)
+
+| Item | Change |
+|---|---|
+| A: a 401/403 on the readiness request must write the marker | D8 row 6 writes `rejected`/`banned` exactly as row 7; T4 case; M21 |
+| B: the card's acceptance steps are stale | The spec's S1–S8 were reported to the card again (report of this round) |
+| Nit: an HA reconcile that errored | Counts as «just started» (D8 row 2, D8c); T3/T4; M22 |
+| Nit: README on `check` with a rejected marker | D2a and D11 say `check` still sends the token then, one failed login each |
