@@ -363,14 +363,20 @@ func applyReconcile(cli *docker.Client, cfg config.Config, force bool) error {
 
 // snapshot tars the current config and records the running image digest.
 func snapshot(cli *docker.Client, cfg config.Config, prefix string) (string, error) {
-	src := dockerargs.ConfigSource(cfg)
-	image := dockerargs.ImageRef(cfg)
 	digest, _ := cli.ContainerRepoDigest(dockerargs.ContainerName, cfg.ImageRegistry) // best-effort
 	name := prefix + "-" + time.Now().Format("20060102-150405")
-	if err := cli.Run(backup.SnapshotArgs(src, image, name, digest)); err != nil {
-		return "", fmt.Errorf("snapshot: %w", err)
+	return name, snapshotAs(cli, cfg, name, digest)
+}
+
+// snapshotAs writes snapshot name recording digest; on failure it deletes
+// the .partial files, so no truncated snapshot is ever left (D25).
+func snapshotAs(cli *docker.Client, cfg config.Config, name, digest string) error {
+	image := dockerargs.ImageRef(cfg)
+	if err := cli.Run(backup.SnapshotArgs(dockerargs.ConfigSource(cfg), image, name, digest)); err != nil {
+		_ = cli.Run(backup.RemovePartialArgs(image, name))
+		return fmt.Errorf("snapshot: %w", err)
 	}
-	return name, nil
+	return nil
 }
 
 func runRollback(cli *docker.Client, cfg config.Config) error {

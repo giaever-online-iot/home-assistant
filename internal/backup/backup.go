@@ -10,17 +10,32 @@ import (
 const BackupsVolume = "homeassistant-backups"
 
 // SnapshotArgs builds `docker run --rm` args that tar /config into the backups
-// volume as <name>.tar.gz and write the image digest to <name>.image.
+// volume as <name>.tar.gz and write the image digest to <name>.image. Both
+// are written as .partial first and renamed when complete, the .tar.gz last,
+// so a killed or failed tar never leaves a final name behind (W-18 D25).
 func SnapshotArgs(source, image, name, digest string) []string {
 	script := fmt.Sprintf(
-		"set -e; tar czf /backups/%s.tar.gz -C /config .; printf '%%s' %q > /backups/%s.image",
-		name, digest, name)
+		"set -e; printf '%%s' %q > /backups/%[2]s.image.partial; "+
+			"tar czf /backups/%[2]s.tar.gz.partial -C /config .; "+
+			"mv /backups/%[2]s.image.partial /backups/%[2]s.image; "+
+			"mv /backups/%[2]s.tar.gz.partial /backups/%[2]s.tar.gz",
+		digest, name)
 	return []string{
 		"run", "--rm",
 		"-v", source + ":/config:ro",
 		"-v", BackupsVolume + ":/backups",
 		"--entrypoint", "sh",
 		image, "-c", script,
+	}
+}
+
+// RemovePartialArgs builds args that delete a snapshot's .partial files.
+func RemovePartialArgs(image, name string) []string {
+	return []string{
+		"run", "--rm",
+		"-v", BackupsVolume + ":/backups",
+		"--entrypoint", "sh",
+		image, "-c", fmt.Sprintf("rm -f /backups/%s.tar.gz.partial /backups/%s.image.partial", name, name),
 	}
 }
 
