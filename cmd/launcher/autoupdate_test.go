@@ -479,3 +479,25 @@ func TestAbortPinFailureLeavesPhaseUnpinned(t *testing.T) {
 		t.Errorf("phase %q, saved %+v; want phase unpinned with run.unpinned", u.st.Phase, saved)
 	}
 }
+
+// Controller ruling Q1 C (D13, D14): when the rollback path cannot tell
+// whether HA exists it stops: no rm, no restore of /config under an HA that
+// may still run; phase rolling-back stays for recovery; transient.
+func TestRollbackExistsErrorStopsBeforeTheRestore(t *testing.T) {
+	f := auBox("sha256:new")
+	haIs(f, "candidate")
+	f.errs[keyExistsHA] = errors.New("Cannot connect to the Docker daemon")
+	u, _ := newTestUpdater(t, f, `{}`, inPhase(autoupdate.PhaseChecking, recRun), allHealthy)
+	got := u.rollback("unhealthy")
+	if got.result != autoupdate.ResultTransient || !strings.Contains(got.message, "checking for Home Assistant") {
+		t.Errorf("result %v %q, want transient \"checking for Home Assistant\"", got.result, got.message)
+	}
+	for _, c := range []string{keyRemoveHA, "run --rm", prefixRunHA, "<health"} {
+		if indexOfCall(f.calls, c) >= 0 {
+			t.Errorf("unexpected %q; calls:\n%s", c, strings.Join(f.calls, "\n"))
+		}
+	}
+	if saved, _ := autoupdate.Load(u.statePath); saved.Phase != autoupdate.PhaseRollingBack || u.st.Bad != nil {
+		t.Errorf("saved phase %q, bad %+v; want rolling-back, no bad", saved.Phase, u.st.Bad)
+	}
+}

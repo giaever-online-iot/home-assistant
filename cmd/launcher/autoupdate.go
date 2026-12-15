@@ -337,7 +337,11 @@ func (u *updater) rollbackPath(reason string) (outcome, bool) {
 	if err := u.repin(); err != nil {
 		return u.rollbackFailed("pinning image.digest="+rec.Old, err), false
 	}
-	if exists, _ := u.cli.Exists(dockerargs.ContainerName); exists {
+	exists, err := u.cli.Exists(dockerargs.ContainerName)
+	if err != nil { // never restore /config under an HA that may still run (controller ruling Q1 C)
+		return u.rollbackFailed("checking for Home Assistant", err), false
+	}
+	if exists {
 		if err := u.cli.Remove(dockerargs.ContainerName); err != nil {
 			return u.rollbackFailed("removing Home Assistant", err), false
 		}
