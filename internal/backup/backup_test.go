@@ -136,3 +136,20 @@ func TestDeleteArgs(t *testing.T) {
 		t.Errorf("DeleteArgs = %s", got)
 	}
 }
+
+// W-18 F5: the helpers that write /config or a snapshot carry one fixed
+// label, so a leftover one (its launcher killed) can be found and removed
+// before another starts: never two writers on /config.
+func TestConfigHelpersCarryTheLabel(t *testing.T) {
+	if HelperLabel != "io.giaever.home-assistant.helper=config" {
+		t.Errorf("HelperLabel = %q", HelperLabel)
+	}
+	for name, args := range map[string][]string{
+		"snapshot": SnapshotArgs("homeassistant-config", "img:tag", "auto-update-20261215-030000", "sha256:abc"),
+		"restore":  RestoreArgs("homeassistant-config", "img:tag", "auto-update-20261215-030000"),
+	} {
+		if !strings.Contains(join(args), "--label "+HelperLabel+" ") {
+			t.Errorf("%s args carry no --label %s: %s", name, HelperLabel, join(args))
+		}
+	}
+}

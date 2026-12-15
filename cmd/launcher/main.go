@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -393,10 +394,40 @@ func snapshot(cli *docker.Client, cfg config.Config, prefix string) (string, err
 // snapshotAs writes snapshot name recording digest; on failure it deletes
 // the .partial files, so no truncated snapshot is ever left (D25).
 func snapshotAs(cli *docker.Client, cfg config.Config, name, digest string) error {
+	return snapshotAsTo(cli, cfg, name, digest, os.Stderr)
+}
+
+func snapshotAsTo(cli *docker.Client, cfg config.Config, name, digest string, log io.Writer) error {
+	if err := clearHelpers(cli, log); err != nil {
+		return fmt.Errorf("snapshot: %w", err)
+	}
 	image := dockerargs.ImageRef(cfg)
 	if err := cli.Run(backup.SnapshotArgs(dockerargs.ConfigSource(cfg), image, name, digest)); err != nil {
 		_ = cli.Run(backup.RemovePartialArgs(image, name))
 		return fmt.Errorf("snapshot: %w", err)
+	}
+	return nil
+}
+
+// clearHelpers force-removes leftover snapshot/restore helpers (W-18 F5).
+// Every command that starts one holds the lock, so a helper found under
+// the lock belongs to a killed launcher (a snap refresh, the start
+// timeout, an OOM kill): its `docker run --rm` keeps running, and a second
+// restore or snapshot beside it would make two writers on /config or on a
+// snapshot. A docker error here is "cannot tell": the caller starts no
+// helper and returns the error (transient; nothing is marked bad).
+func clearHelpers(cli *docker.Client, log io.Writer) error {
+	names, err := cli.ListByLabel(backup.HelperLabel)
+	if err != nil {
+		return fmt.Errorf("listing leftover backup helpers: %w", err)
+	}
+	for _, n := range names {
+		if err := cli.Remove(n); err != nil {
+			return fmt.Errorf("removing leftover backup helper %s: %w", n, err)
+		}
+	}
+	if len(names) > 0 {
+		fmt.Fprintf(log, "removed %d leftover backup helper container(s) (%s) before starting a new one\n", len(names), strings.Join(names, ", "))
 	}
 	return nil
 }
@@ -466,6 +497,9 @@ func runRollback(cli *docker.Client, cfg config.Config, sc snapctler, statePath 
 	meta, _ := cli.Capture(backup.ReadMetaArgs(image, name))
 	digest := strings.TrimSpace(meta)
 
+	if err := clearHelpers(cli, os.Stderr); err != nil {
+		return err // before HA is removed: a docker error leaves HA and /config as they are
+	}
 	if err := cli.Remove(dockerargs.ContainerName); err != nil {
 		return err
 	}

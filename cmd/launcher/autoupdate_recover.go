@@ -43,6 +43,13 @@ func (u *updater) recover(a actor) outcome {
 		u.unsafe = err
 		return outcome{autoupdate.ResultTransient, fmt.Sprintf("cannot inspect Home Assistant (%v); the interrupted run (phase %s) is left for the next try", err, u.st.Phase)}
 	}
+	// The killed run's snapshot or restore helper may still run (W-18 F5):
+	// it goes before any step, so it can neither write /config beside a
+	// new restore nor rename a .partial into a snapshot after the run ends.
+	if err := clearHelpers(u.cli, u.out); err != nil {
+		u.unsafe = err
+		return outcome{autoupdate.ResultTransient, fmt.Sprintf("%v; the interrupted run (phase %s) is left for the next try", err, u.st.Phase)}
+	}
 	step := autoupdate.RecoveryStep(u.st.Phase, exists, digest, rec)
 	u.progress("recovering an interrupted run: phase %s, Home Assistant %s → %s", u.st.Phase, describe(exists, digest), step)
 	switch step {

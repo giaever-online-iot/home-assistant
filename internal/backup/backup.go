@@ -9,6 +9,11 @@ import (
 // BackupsVolume is the docker named volume holding snapshots.
 const BackupsVolume = "homeassistant-backups"
 
+// HelperLabel marks every helper container that writes /config or a
+// snapshot (W-18 F5). Its launcher holds the lock while it runs, so one
+// found under the lock is a leftover of a killed launcher.
+const HelperLabel = "io.giaever.home-assistant.helper=config"
+
 // SnapshotArgs builds `docker run --rm` args that tar /config into the backups
 // volume as <name>.tar.gz and write the image digest to <name>.image. Both
 // are written as .partial first and renamed when complete, the .tar.gz last,
@@ -24,6 +29,7 @@ func SnapshotArgs(source, image, name, digest string) []string {
 		"run", "--rm",
 		"-v", source + ":/config:ro",
 		"-v", BackupsVolume + ":/backups",
+		"--label", HelperLabel,
 		"--entrypoint", "sh",
 		image, "-c", script,
 	}
@@ -49,6 +55,7 @@ func RestoreArgs(source, image, name string) []string {
 		"run", "--rm",
 		"-v", source + ":/config",
 		"-v", BackupsVolume + ":/backups",
+		"--label", HelperLabel,
 		"--entrypoint", "sh",
 		image, "-c", script,
 	}

@@ -196,7 +196,7 @@ func (u *updater) update(old, candidate string, unpin bool) outcome {
 		return u.abort(fmt.Sprintf("stopping Home Assistant failed (%v)", err))
 	}
 	u.progress("snapshot %s", name)
-	if err := snapshotAs(u.cli, u.cfg, name, old); err != nil {
+	if err := snapshotAsTo(u.cli, u.cfg, name, old, u.out); err != nil {
 		return u.abort(fmt.Sprintf("%v", err))
 	}
 	u.setPhase(autoupdate.PhaseSnapshotted)
@@ -336,6 +336,10 @@ func (u *updater) rollbackPath(reason string) (outcome, bool) {
 	u.progress("rolling back to %s: %s", rec.Old, reason)
 	if err := u.repin(); err != nil {
 		return u.rollbackFailed("pinning image.digest="+rec.Old, err, false), false
+	}
+	// One writer on /config (W-18 F5): a killed run's restore may still run.
+	if err := clearHelpers(u.cli, u.out); err != nil {
+		return u.rollbackFailed("clearing leftover backup helpers", err, false), false
 	}
 	exists, err := u.cli.Exists(dockerargs.ContainerName)
 	if err != nil { // never restore /config under an HA that may still run (controller ruling Q1 C)
