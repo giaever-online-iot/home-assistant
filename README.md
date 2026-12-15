@@ -22,10 +22,43 @@ Ports bind to 127.0.0.1 by default (reachable through the sidebar only); publish
 - **Environment variables**: Uppercase names require the JSON-document form: `sudo snap set home-assistant addons.x.environment='{"TZ":"Europe/Oslo"}'`
 - **Panels**: An add-on gets a sidebar panel when it has at least one `ingress.*` key, e.g. `addons.nodered.ingress.title="Node-RED"`. An empty map counts as unset, at every level.
 - **Include line**: The snap adds `ingress: !include snap-ingress.yaml` to `configuration.yaml` only when `configuration.yaml` exists and is not empty; it never creates it. Until it has content, every reconcile with panels prints a warning and the panels are not loaded.
-- **Restarts**: hass_ingress reads its YAML only at startup, so Home Assistant restarts (30–60 s) whenever the panels change. Several add-ons set in **one** `snap set` cost one restart; separate `snap set` calls cost one each. `home-assistant.ingress sync` restarts only when the panels changed or the include line had to be added; `home-assistant.ingress sync --force` always writes the panel file and restarts.
+- **Restarts**: Home Assistant restarts (30–60 s) whenever the panels change, unless an HA API token is stored (see [Panel changes without a restart](#panel-changes-without-a-restart-optional-ha-api-token)). Several add-ons set in **one** `snap set` cost one restart; separate `snap set` calls cost one each. `home-assistant.ingress sync` restarts only when the panels changed or the include line had to be added; `home-assistant.ingress sync --force` always writes the panel file and restarts.
 - **Anonymous volumes**: Recreating or removing an add-on deletes its anonymous volumes (`docker rm -v`). Named volumes (`ha-addon-<name>-data`, `homeassistant-config`) and bind mounts are never deleted. An image `VOLUME` that neither `data-dir` nor a `volumes.*` entry covers at exactly that path is anonymous: the reconcile warns about it, and its content is discarded on the next recreate or removal. The same goes for an anonymous `-v /path` in `docker.extra-args`. Volumes orphaned by earlier releases are not cleaned up: list them with `docker volume ls -qf dangling=true`, check each with `docker volume inspect`, and remove only the ones you recognise.
 - **Devices**: The `devices.*` namespace is reserved for a later release.
 - **Backups**: Add-on volumes are not included in `backup` or `rollback` snapshots.
+
+### Panel changes without a restart (optional HA API token)
+
+By default a panel change restarts Home Assistant (30–60 s). With an HA API token stored, the snap calls hass_ingress's `ingress.reload` service instead (hass_ingress 1.4.0 or later), and the sidebar changes without a restart. Whenever the reload cannot be trusted or fails, the snap restarts Home Assistant as before and logs one line that says why (`snap logs home-assistant.daemon`). A Home Assistant that the same reconcile just started is always restarted, and `home-assistant.ingress sync --force` always restarts.
+
+To set it up:
+
+1. In Home Assistant, create a dedicated user with admin rights. `ingress.reload` is an admin-only service. A dedicated user lets you revoke its token on its own and recognise its actions in the logbook.
+2. On that user's Profile → Security page, create a long-lived access token.
+3. Store it with `sudo home-assistant.api-token set`, and paste it at the hidden prompt (or pipe it in: `sudo home-assistant.api-token set < file`).
+4. Run `sudo home-assistant.api-token check`. `valid` means Home Assistant accepts the token; it cannot prove admin rights. The first panel change does.
+
+Every `home-assistant.api-token` subcommand (`set`, `unset`, `status`, `check`) needs `sudo`.
+
+The snap calls only `127.0.0.1`. Under model A it uses `ha-api.port` (default 8123); set it when Home Assistant's `http: server_port` is different, e.g. `sudo snap set home-assistant ha-api.port=8124`. Under model B it always uses 8123, the port the snap publishes. A Home Assistant served over https is detected; its certificate is not verified, because the connection never leaves the host. If Home Assistant does not answer on `127.0.0.1` (e.g. `http: server_host` is another address), every reload fails and Home Assistant restarts as before.
+
+**The security trade-off.** An admin token gives full control of Home Assistant: its configuration, its users, every entity, and anything an admin can trigger. The snap stores it in `/var/snap/home-assistant/common/ha-api/token`, readable by root only, and root on the host already controls Home Assistant's `/config` and docker. What the token adds is reach:
+
+- It is in `snap save` snapshots and in any backup of `/var/snap/home-assistant/common`.
+- It is in the automatic snapshot snapd takes on `snap remove`, which snapd keeps for its automatic-snapshot retention (31 days by default) unless you remove the snap with `snap remove --purge`.
+- It stays valid until you revoke it in Home Assistant.
+- It is sent over loopback without TLS verification.
+
+To revoke it, delete the token in Home Assistant (Profile → Security), then run `sudo home-assistant.api-token unset`.
+
+Never put the token in `snap set`. The snap rejects `ha-api.token` (and every `ha-api.*` key except `ha-api.port`), but by then the value has already been in your shell history and in snapd's change data. If you ever did that, revoke the token in Home Assistant and create a new one. A key in another namespace, such as `ha.token`, is not seen by the snap at all and stays in `snap get`.
+
+**Markers.** When Home Assistant refuses the token, the snap stops sending it, so a revoked token cannot pile up failed logins. Each failed login raises a "Login attempt failed" notification, and with `http: login_attempts_threshold` set, Home Assistant bans the address. `sudo home-assistant.api-token status` shows the marker:
+
+- `rejected` (401): the token is invalid, revoked, or not an admin's. Store a valid admin token with `sudo home-assistant.api-token set`.
+- `banned` (403): Home Assistant has banned the address. Remove it from `/config/ip_bans.yaml`, restart Home Assistant, then run `sudo home-assistant.api-token check`.
+
+`check` still sends the token while a `rejected` marker is set. Each check with a token Home Assistant rejects counts as one more failed login (and one more notification), so do not run it in a loop.
 
 ### Bridge mode (model B)
 
