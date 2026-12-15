@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"crypto/tls"
+	"fmt"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -396,4 +397,25 @@ func TestDefaultTimeouts(t *testing.T) {
 	if d != 5*time.Second || s != 5*time.Second || c != time.Second {
 		t.Errorf("CallTimeout 1s: %v, %v, %v; want 5s, 5s, 1s", d, s, c)
 	}
+}
+
+// D6 (64 KiB bound), G7: a /api/config answer whose "state" comes after more
+// than 64 KiB is cut off before it, so State reports no state, which the
+// launcher turns into a restart. This pins the fail-safe; the bound is the
+// approved spec's.
+func TestStateBeyondTheBodyBoundFailsSafe(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/config" {
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		fmt.Fprintf(w, `{"components":["%s"],"state":"RUNNING"}`, strings.Repeat("a", 70<<10))
+	}))
+	defer srv.Close()
+	c := NewClient(portOf(t, srv.URL), sentinel, short)
+	state, o := c.State(context.Background())
+	if state != "" || o.OK() || o.String() != "Home Assistant's /api/config has no state" {
+		t.Errorf("State = %q, %+v (%q); want no state and the fail-safe outcome", state, o, o.String())
+	}
+	noToken(t, "oversized", o)
 }
