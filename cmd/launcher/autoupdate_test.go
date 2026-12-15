@@ -674,3 +674,25 @@ func TestHealthDockerErrorAfterTheRollbackIsTransient(t *testing.T) {
 		})
 	}
 }
+
+// W-18 re-review 2 (W-15 D8 row 2): the auto-update recreate hands HA's own
+// reconcile action to the panel step, so a freshly created HA with a panel
+// change is restarted, never sent an HA API reload that could race its
+// setup during the health check.
+func TestRecreateHAFreshHAIsNotReloaded(t *testing.T) {
+	ha := &fakeHAClient{state: "RUNNING", stateOut: haOK, callOut: haOK}
+	useFakeHA(t, ha, true)
+	f := syncFake("", "default_config:\n"+includeYAMLLine)
+	withManifest(f, manifestJSON("1.4.0"))
+	f.errs[keyCatIngres] = errors.New("exit status 1")
+	u, _ := newTestUpdater(t, f, modelBNodeRED, autoupdate.State{}, nil)
+	if _, err := u.recreateHA(false); err != nil {
+		t.Fatal(err)
+	}
+	if indexOfCall(f.calls, prefixRunHA) < 0 {
+		t.Fatalf("HA was not created; calls:\n%s", strings.Join(f.calls, "\n"))
+	}
+	if n := f.count(keyRestart); n != 1 || ha.states+ha.calls != 0 {
+		t.Errorf("restarts %d, HA API requests %d; want one restart and no request", n, ha.states+ha.calls)
+	}
+}
