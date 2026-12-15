@@ -207,7 +207,7 @@ func preflightContainer(cli *docker.Client, cfg config.Config) error {
 
 func main() {
 	if len(os.Args) < 2 {
-		fmt.Fprintln(os.Stderr, "usage: launcher <daemon|reconcile|update|backup|rollback|check-config|cli|install|ingress|validate|prune-config>")
+		fmt.Fprintln(os.Stderr, "usage: launcher <daemon|reconcile|update|backup|rollback|check-config|cli|install|ingress|api-token|validate|prune-config>")
 		os.Exit(2)
 	}
 	if err := run(os.Args[1]); err != nil {
@@ -220,6 +220,11 @@ func run(cmd string) error {
 	// "prune-config" works on the raw config document, not the parsed one.
 	if cmd == "prune-config" {
 		return runPruneConfig()
+	}
+	// "api-token" is root-only and docker-free; it reads snap config only
+	// for `check` (W-15 D2a, D5).
+	if cmd == "api-token" {
+		return runAPIToken(os.Args[2:], defaultAPITokenEnv())
 	}
 	cfg, err := loadConfig()
 	if err != nil {
