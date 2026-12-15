@@ -110,7 +110,7 @@ func TestManualCommandsEndAnUnfinishedRun(t *testing.T) {
 		}
 		// The daemon's next start finds nothing to recover.
 		before := len(f.calls)
-		if _, noPull := daemonRecover(docker.NewWithRunner(f), mustParse(t, `{}`), fakeSnapctl{f}, path, &bytes.Buffer{}); noPull || len(f.calls) != before {
+		if _, noPull, _ := daemonRecover(docker.NewWithRunner(f), mustParse(t, `{}`), fakeSnapctl{f}, path, &bytes.Buffer{}); noPull || len(f.calls) != before {
 			t.Errorf("%s: the daemon recovered after the manual command: %q", tc.name, f.calls[before:])
 		}
 	}

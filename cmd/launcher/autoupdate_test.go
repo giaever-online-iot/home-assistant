@@ -395,3 +395,32 @@ func TestSimulateUnhealthy(t *testing.T) {
 			f.count("<precheck>"), f.count("<health update>"), f.count("<health rollback>"))
 	}
 }
+
+// Controller ruling Q1 A (D12, D13): an error reading the new container's
+// digest is not "a different digest": no rollback, no bad, phase recreating
+// stays saved for recovery, which checks the real container; transient.
+func TestUpdateDigestInspectErrorIsTransient(t *testing.T) {
+	f := auBox("sha256:new")
+	swap := f.hook
+	f.hook = func(f *fakeRunner, call string) {
+		swap(f, call)
+		if strings.HasPrefix(call, prefixRunHA) {
+			f.errs[keyHAImageID] = errors.New("Cannot connect to the Docker daemon")
+		}
+	}
+	u, _ := newTestUpdater(t, f, `{}`, autoupdate.State{}, allHealthy)
+	got := u.check()
+	if got.result != autoupdate.ResultTransient || !strings.Contains(got.message, "cannot read the new container's digest") {
+		t.Fatalf("result %v %q, want transient \"cannot read the new container's digest\"", got.result, got.message)
+	}
+	run := indexOfCall(f.calls, prefixRunHA)
+	for _, c := range []string{keyRemoveHA, "<snapctl set", "run --rm", "<health"} {
+		if i := indexOfCall(f.calls[run:], c); i >= 0 {
+			t.Errorf("%q after the recreate; calls:\n%s", c, strings.Join(f.calls, "\n"))
+		}
+	}
+	saved, _ := autoupdate.Load(u.statePath)
+	if u.st.Phase != autoupdate.PhaseRecreating || saved.Phase != autoupdate.PhaseRecreating || u.st.Bad != nil || saved.Run == nil {
+		t.Errorf("state %+v, saved %+v; want phase recreating with the run, no bad", u.st, saved)
+	}
+}

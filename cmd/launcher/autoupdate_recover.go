@@ -38,10 +38,10 @@ func (u *updater) recover(a actor) outcome {
 		return outcome{autoupdate.ResultInterrupted, fmt.Sprintf("phase %q had no run record; cleared", u.st.Phase)}
 	}
 	rec := *u.st.Run
-	exists, _ := u.cli.Exists(dockerargs.ContainerName)
-	digest := ""
-	if exists {
-		digest = u.runningDigest()
+	exists, digest, err := u.haDigest()
+	if err != nil { // cannot tell is never absent: nothing is touched (controller ruling Q1 A)
+		u.unsafe = err
+		return outcome{autoupdate.ResultTransient, fmt.Sprintf("cannot inspect Home Assistant (%v); the interrupted run (phase %s) is left for the next try", err, u.st.Phase)}
 	}
 	step := autoupdate.RecoveryStep(u.st.Phase, exists, digest, rec)
 	u.progress("recovering an interrupted run: phase %s, Home Assistant %s → %s", u.st.Phase, describe(exists, digest), step)
@@ -98,18 +98,19 @@ func describe(exists bool, digest string) string {
 // daemonRecover is the daemon's half of D13, run under the lock before its
 // start reconcile. It returns the config to reconcile with (possibly just
 // re-pinned) and whether HA's spec must skip the pull (D26): every daemon
-// reconcile during a non-idle phase does. It never health-checks.
-func daemonRecover(cli *docker.Client, cfg config.Config, sc snapctler, statePath string, out io.Writer) (config.Config, bool) {
+// reconcile during a non-idle phase does. It never health-checks. A
+// non-nil error means the daemon must not reconcile at all.
+func daemonRecover(cli *docker.Client, cfg config.Config, sc snapctler, statePath string, out io.Writer) (config.Config, bool, error) {
 	if statePath == "" {
-		return cfg, false
+		return cfg, false, nil
 	}
 	st, err := autoupdate.Load(statePath)
 	if err != nil {
 		fmt.Fprintf(out, "warning: auto-update state: %v\n", err)
-		return cfg, false
+		return cfg, false, nil
 	}
 	if st.Idle() {
-		return cfg, false
+		return cfg, false, nil
 	}
 	u := &updater{
 		cli: cli, cfg: cfg, st: st, statePath: statePath, snapctl: sc, out: out, now: time.Now,
@@ -117,8 +118,12 @@ func daemonRecover(cli *docker.Client, cfg config.Config, sc snapctler, statePat
 			panic("the daemon never health-checks (D13)")
 		},
 	}
-	if o := u.recover(actorDaemon); o.message != "" {
+	o := u.recover(actorDaemon)
+	if u.unsafe != nil {
+		return cfg, false, fmt.Errorf("auto-update: %s", o.message)
+	}
+	if o.message != "" {
 		u.progress("daemon: %s", o.message)
 	}
-	return u.cfg, true
+	return u.cfg, true, nil
 }

@@ -77,6 +77,9 @@ type updater struct {
 	precheck  func() bool                           // D11
 	health    func(healthPurpose) autoupdate.Report // D10
 	opts      runOpts
+	// unsafe is set when recovery cannot tell which HA container exists:
+	// the daemon must not reconcile then (controller ruling Q1 A).
+	unsafe error
 }
 
 // newUpdater wires the real probe, clock and snapctl.
@@ -124,6 +127,20 @@ func (u *updater) runningDigest() string {
 	return d
 }
 
+// haDigest reads the HA container that exists now: absent, or its digest of
+// image.registry ("" for none). A docker error is returned, never read as
+// "absent" or "no digest": cannot tell is not absent (D13; controller
+// ruling Q1 A).
+func (u *updater) haDigest() (exists bool, digest string, err error) {
+	if exists, err = u.cli.Exists(dockerargs.ContainerName); err != nil || !exists {
+		return false, "", err
+	}
+	if digest, err = u.cli.ContainerRepoDigest(dockerargs.ContainerName, u.cfg.ImageRegistry); err != nil {
+		return false, "", err
+	}
+	return true, digest, nil
+}
+
 // checkHealth applies --simulate-unhealthy to the post-update check only
 // (D7, T16).
 func (u *updater) checkHealth(p healthPurpose) autoupdate.Report {
@@ -135,7 +152,10 @@ func (u *updater) checkHealth(p healthPurpose) autoupdate.Report {
 
 // check is one run from stage-1 decide to the end (D9, D11, D12).
 func (u *updater) check() outcome {
-	running := u.runningDigest()
+	_, running, err := u.haDigest()
+	if err != nil {
+		return outcome{autoupdate.ResultTransient, fmt.Sprintf("cannot inspect Home Assistant (%v); retrying next tick", err)}
+	}
 	in := autoupdate.Inputs{
 		Suspended: u.st.Suspended, ConfigDigest: u.cfg.ImageDigest,
 		AutoPin: u.st.AutoPin, Running: running, Bad: u.st.Bad,
@@ -202,7 +222,11 @@ func (u *updater) update(old, candidate string, unpin bool) outcome {
 	if err != nil {
 		return u.rollback(fmt.Sprintf("recreating Home Assistant failed (%v)", err))
 	}
-	if got := u.runningDigest(); got != candidate {
+	_, got, err := u.haDigest()
+	if err != nil { // phase recreating stays: recovery reads the real container
+		return outcome{autoupdate.ResultTransient, fmt.Sprintf("cannot read the new container's digest (%v); recovery checks it within the hour", err)}
+	}
+	if got != candidate {
 		return u.rollback(fmt.Sprintf("the new container runs %q, not the candidate %s", got, candidate))
 	}
 	u.setPhase(autoupdate.PhaseChecking)

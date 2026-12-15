@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"errors"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -117,7 +118,10 @@ func daemonStart(t *testing.T, f *fakeRunner, path string, cfg config.Config) co
 	t.Helper()
 	cli := docker.NewWithRunner(f)
 	var out bytes.Buffer
-	cfg, noPull := daemonRecover(cli, cfg, fakeSnapctl{f}, path, &out)
+	cfg, noPull, err := daemonRecover(cli, cfg, fakeSnapctl{f}, path, &out)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if _, err := reconcileSetWith(cli, cfg, false, noPull); err != nil {
 		t.Fatal(err)
 	}
@@ -222,7 +226,7 @@ func TestDaemonLockOrder(t *testing.T) {
 	err := daemonSequence(daemonDeps{
 		acquire:    func() (func(), error) { step("acquire"); return func() { step("release") }, nil },
 		loadConfig: func() (config.Config, error) { step("load"); return config.Config{}, nil },
-		prepare:    func(c config.Config) (config.Config, bool) { step("prepare"); return c, false },
+		prepare:    func(c config.Config) (config.Config, bool, error) { step("prepare"); return c, false, nil },
 		reconcile:  func(config.Config, bool) error { step("reconcile"); return nil },
 		follow:     func() error { step("follow"); return nil },
 	})
@@ -241,11 +245,93 @@ func TestDaemonReleasesOnError(t *testing.T) {
 	_ = daemonSequence(daemonDeps{
 		acquire:    func() (func(), error) { return func() { released = true }, nil },
 		loadConfig: func() (config.Config, error) { return config.Config{}, nil },
-		prepare:    func(c config.Config) (config.Config, bool) { return c, false },
+		prepare:    func(c config.Config) (config.Config, bool, error) { return c, false, nil },
 		reconcile:  func(config.Config, bool) error { return errors.New("HA failed") },
 		follow:     func() error { t.Error("followed logs after a failed reconcile"); return nil },
 	})
 	if !released {
 		t.Error("lock not released after a failed reconcile")
+	}
+}
+
+var errDockerDown = errors.New("Cannot connect to the Docker daemon at unix:///var/run/docker.sock. Is the docker daemon running?")
+
+// Controller ruling Q1 A (D13): a docker error while recovery reads the HA
+// container is "cannot tell", never "absent": no rm, no restore, no pin, no
+// health check, the state file untouched, transient. The next tick tries
+// again; a candidate is never recorded as bad on a docker error.
+func TestTickRecoveryDockerErrorIsTransient(t *testing.T) {
+	restore := strings.Join(backup.RestoreArgs("homeassistant-config", haRegistry+"@sha256:old", snapName), " ")
+	unpinned := recRun
+	unpinned.Unpinned = true
+	for _, tc := range []struct {
+		name    string
+		st      autoupdate.State
+		failing string
+	}{
+		{"checking, docker ps fails", inPhase(autoupdate.PhaseChecking, recRun), keyExistsHA},
+		{"rollback-checking, docker ps fails", inPhase(autoupdate.PhaseRollbackChecking, recRun), keyExistsHA},
+		{"unpinned, inspect of HA's image fails", inPhase(autoupdate.PhaseUnpinned, unpinned), keyHAImageID},
+		{"rollback-checking, inspect of HA's image fails", inPhase(autoupdate.PhaseRollbackChecking, recRun), keyHAImageID},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := auBox("sha256:new")
+			f.errs[tc.failing] = errDockerDown
+			u, _ := newTestUpdater(t, f, `{}`, tc.st, allHealthy)
+			if err := autoupdate.Save(u.statePath, tc.st); err != nil {
+				t.Fatal(err)
+			}
+			before, _ := os.ReadFile(u.statePath)
+			got := u.recover(actorTick)
+			if got.result != autoupdate.ResultTransient || !strings.Contains(got.message, "cannot inspect Home Assistant") {
+				t.Errorf("result %v %q, want transient \"cannot inspect Home Assistant\"", got.result, got.message)
+			}
+			for _, c := range []string{keyRemoveHA, restore, prefixRunHA, "<snapctl", "<health"} {
+				if indexOfCall(f.calls, c) >= 0 {
+					t.Errorf("unexpected %q on a docker error; calls:\n%s", c, strings.Join(f.calls, "\n"))
+				}
+			}
+			if after, _ := os.ReadFile(u.statePath); !bytes.Equal(before, after) {
+				t.Errorf("the state file changed:\n%s\nwant:\n%s", after, before)
+			}
+			if u.st.Phase != tc.st.Phase || u.st.Bad != nil || *u.st.Run != *tc.st.Run {
+				t.Errorf("state %+v, want phase %s, the run untouched, no bad", u.st, tc.st.Phase)
+			}
+		})
+	}
+}
+
+// Controller ruling Q1 A (D13): the daemon that cannot read the HA
+// container exits with an error before its reconcile (systemd restarts it
+// after restart-delay); it changes nothing.
+func TestDaemonDockerErrorDoesNotReconcile(t *testing.T) {
+	for _, tc := range []struct {
+		phase   autoupdate.Phase
+		failing string
+	}{{autoupdate.PhaseChecking, keyExistsHA}, {autoupdate.PhaseRollbackChecking, keyExistsHA}, {autoupdate.PhaseRecreating, keyHAImageID}} {
+		f, path, cfg := daemonBox(t, inPhase(tc.phase, recRun), "candidate", `{}`)
+		f.errs[tc.failing] = errDockerDown
+		before, _ := os.ReadFile(path)
+		reconciled, released := false, false
+		err := daemonSequence(daemonDeps{
+			acquire:    func() (func(), error) { return func() { released = true }, nil },
+			loadConfig: func() (config.Config, error) { return cfg, nil },
+			prepare: func(c config.Config) (config.Config, bool, error) {
+				return daemonRecover(docker.NewWithRunner(f), c, fakeSnapctl{f}, path, &bytes.Buffer{})
+			},
+			reconcile: func(config.Config, bool) error { reconciled = true; return nil },
+			follow:    func() error { t.Errorf("%s: followed logs", tc.phase); return nil },
+		})
+		if err == nil || reconciled || !released {
+			t.Errorf("%s: err %v, reconciled %v, lock released %v; want an error, no reconcile, the lock released", tc.phase, err, reconciled, released)
+		}
+		for _, c := range []string{keyRemoveHA, "<snapctl", prefixRunHA, "run --rm"} {
+			if indexOfCall(f.calls, c) >= 0 {
+				t.Errorf("%s: unexpected %q; calls:\n%s", tc.phase, c, strings.Join(f.calls, "\n"))
+			}
+		}
+		if after, _ := os.ReadFile(path); !bytes.Equal(before, after) {
+			t.Errorf("%s: the state file changed:\n%s", tc.phase, after)
+		}
 	}
 }

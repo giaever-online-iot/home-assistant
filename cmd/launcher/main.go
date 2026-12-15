@@ -499,7 +499,7 @@ func runRollback(cli *docker.Client, cfg config.Config, sc snapctler, statePath 
 type daemonDeps struct {
 	acquire    func() (release func(), err error)
 	loadConfig func() (config.Config, error)
-	prepare    func(cfg config.Config) (config.Config, bool) // docker check + D13 recovery
+	prepare    func(cfg config.Config) (config.Config, bool, error) // docker check + D13 recovery
 	reconcile  func(cfg config.Config, haNoPull bool) error
 	follow     func() error
 }
@@ -523,7 +523,10 @@ func daemonSequence(d daemonDeps) error {
 	if err != nil {
 		return err
 	}
-	cfg, noPull := d.prepare(cfg)
+	cfg, noPull, err := d.prepare(cfg)
+	if err != nil {
+		return err // no reconcile; systemd restarts the daemon (restart-delay)
+	}
 	if err := d.reconcile(cfg, noPull); err != nil {
 		return err
 	}
@@ -547,7 +550,7 @@ func runDaemon() error {
 			return func() { l.Release() }, err
 		},
 		loadConfig: loadConfig,
-		prepare: func(cfg config.Config) (config.Config, bool) {
+		prepare: func(cfg config.Config) (config.Config, bool, error) {
 			requireDocker()
 			cli = docker.New(dockerBin())
 			return daemonRecover(cli, cfg, execSnapctl{}, autoUpdateStatePath(), os.Stdout)

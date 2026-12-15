@@ -323,3 +323,24 @@ func TestTakeCLILockBusy(t *testing.T) {
 		t.Errorf("takeCLILock = %v", err)
 	}
 }
+
+// Controller ruling Q1 A (D9, D5): a docker error reading HA at the start
+// of a check is transient ("retrying next tick"), not stage-1 "cannot
+// compare", which completes the night (windowDone). Nothing is pulled.
+func TestTickCheckDockerErrorIsTransient(t *testing.T) {
+	for _, failing := range []string{keyExistsHA, keyHAImageID} {
+		r := newTickRig(t, enabledUTC, autoupdate.State{}, inWindow, "sha256:new")
+		r.f.errs[failing] = errors.New("Cannot connect to the Docker daemon")
+		if err := runTick(r.deps); err != nil {
+			t.Fatal(err)
+		}
+		st := r.state(t)
+		if st.WindowDone != nil || st.LastRun == nil || st.LastRun.Result != autoupdate.ResultTransient ||
+			!strings.Contains(st.LastRun.Message, "cannot inspect Home Assistant") {
+			t.Errorf("%s fails: state %+v, last run %+v; want transient, no windowDone", failing, st, st.LastRun)
+		}
+		if r.f.count("pull ") != 0 {
+			t.Errorf("%s fails: pulled", failing)
+		}
+	}
+}
