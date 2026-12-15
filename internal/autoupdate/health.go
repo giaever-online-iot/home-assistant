@@ -104,7 +104,7 @@ func PreCheck(probe Probe, hostport string) bool {
 
 var (
 	ansiRE     = regexp.MustCompile("\x1b\\[[0-9;]*m")
-	haRecordRE = regexp.MustCompile(`^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}(\.\d+)? (DEBUG|INFO|WARNING|ERROR|CRITICAL) \(`)
+	haRecordRE = regexp.MustCompile(`^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}(\.\d+)?(Z|[+-]\d{2}:?\d{2})? (DEBUG|INFO|WARNING|ERROR|CRITICAL) \(`)
 )
 
 // ScanLog counts HA log records (colorlog's ANSI codes stripped: HA colours

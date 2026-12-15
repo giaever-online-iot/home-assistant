@@ -197,6 +197,20 @@ func TestScanLog(t *testing.T) {
 	if n, rec := ScanLog(haLine + "\nnot an HA record\n"); rec != "" || n != 1 {
 		t.Errorf("clean log: records=%d recovery=%q, want 1 and none", n, rec)
 	}
+	// W-18 S17: HA 2026.12 writes a UTC offset after the time. The first
+	// line is verbatim from lav918 (HA 2026.12.2, ANSI stripped).
+	withOffset := []string{
+		"2026-12-15 14:38:07.390+00:00 WARNING (SyncWorker_0) [homeassistant.loader] We found a custom integration ingress which has not been tested by Home Assistant. This component might cause stability problems, be sure to disable it if you experience issues with Home Assistant",
+		"2026-12-15 14:38:07.390-05:30 INFO (MainThread) [homeassistant.setup] Setting up http",
+		"2026-12-15 14:38:07.390Z ERROR (MainThread) [homeassistant.core] Error doing job",
+	}
+	for _, line := range withOffset {
+		for _, l := range []string{line, "\x1b[33m" + line + "\x1b[0m"} {
+			if n, rec := ScanLog(l); n != 1 || rec != "" {
+				t.Errorf("ScanLog(%q): records=%d recovery=%q, want 1 and none", l, n, rec)
+			}
+		}
+	}
 }
 
 // T20 (R2, M27): the health check fed through the real runner sees the
