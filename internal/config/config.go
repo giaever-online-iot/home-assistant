@@ -22,6 +22,7 @@ type Config struct {
 	ExtraArgs     string
 	Ingress       map[string]IngressSpec
 	Addons        map[string]AddonSpec
+	AutoUpdate    AutoUpdate
 }
 
 // IngressSpec is one hass_ingress sidebar panel that proxies to a backend URL.
@@ -57,7 +58,8 @@ type rawConfig struct {
 		WorkMode     string `json:"work-mode"`
 		RequireAdmin *bool  `json:"require-admin"`
 	} `json:"ingress"`
-	Addons map[string]rawAddon `json:"addons"`
+	Addons     map[string]rawAddon `json:"addons"`
+	AutoUpdate rawAutoUpdate       `json:"auto-update"`
 }
 
 const (
@@ -113,6 +115,7 @@ func Parse(data []byte) (Config, error) {
 		ExtraArgs:     raw.Docker.ExtraArgs,
 		Ingress:       ingress,
 		Addons:        addons,
+		AutoUpdate:    raw.AutoUpdate.toSpec(),
 	}, nil
 }
 
@@ -166,6 +169,9 @@ func (c Config) Validate() (warnings []string, err error) {
 		}
 	}
 	if err := c.validateAddons(); err != nil {
+		return warnings, err
+	}
+	if err := c.AutoUpdate.validate(); err != nil {
 		return warnings, err
 	}
 	return warnings, nil
