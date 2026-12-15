@@ -232,7 +232,10 @@ func statusLines(cfg config.Config, st autoupdate.State, running string, now tim
 	if !st.Idle() && st.Run != nil {
 		lines = append(lines, fmt.Sprintf("phase: %s (snapshot %s, old %s, candidate %s)", st.Phase, st.Run.Snapshot, st.Run.Old, st.Run.Candidate))
 	}
-	if st.Phase == autoupdate.PhaseRollingBack {
+	// While the rollback is unfinished only the rollback is advised: an
+	// `update` would create HA on a possibly half-restored /config.
+	rollingBack := st.Phase == autoupdate.PhaseRollingBack
+	if rollingBack {
 		lines = append(lines, "Home Assistant is not started until the rollback completes; the hourly tick retries it, or run: `sudo home-assistant.rollback`")
 	}
 	if st.Bad != nil {
@@ -241,7 +244,7 @@ func statusLines(cfg config.Config, st autoupdate.State, running string, now tim
 	if st.Suspended {
 		lines = append(lines, "suspended: yes; `sudo home-assistant.update`, or turning auto-update off and on, clears it")
 	}
-	if st.AutoPin != "" && cfg.ImageDigest == st.AutoPin {
+	if st.AutoPin != "" && cfg.ImageDigest == st.AutoPin && !rollingBack {
 		lines = append(lines, fmt.Sprintf("HA is held at %s after a failed update; `sudo home-assistant.update` returns to %s", st.AutoPin, cfg.ImageChannel))
 	}
 	return lines

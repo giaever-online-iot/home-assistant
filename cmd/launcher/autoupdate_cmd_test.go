@@ -357,3 +357,21 @@ func TestStatusLinesRollingBack(t *testing.T) {
 		t.Errorf("the rolling-back line shows in phase rollback-checking:\n%s", got)
 	}
 }
+
+// W-18 review 2 (D20): while the rollback is unfinished, status names only
+// the rollback. The pin is already set, but `update` would create HA from
+// the floating tag on a possibly half-restored /config. Once HA is back on
+// the old image (rollback-checking) the held line returns.
+func TestStatusLinesRollingBackNoUpdateHint(t *testing.T) {
+	cfg := mustParse(t, `{"image":{"digest":"sha256:old"}}`)
+	st := inPhase(autoupdate.PhaseRollingBack, recRun)
+	st.AutoPin = "sha256:old"
+	got := strings.Join(statusLines(cfg, st, "", outWindow), "\n")
+	if !strings.Contains(got, "`sudo home-assistant.rollback`") || strings.Contains(got, "home-assistant.update") {
+		t.Errorf("rolling-back status must name home-assistant.rollback and never home-assistant.update:\n%s", got)
+	}
+	st.Phase = autoupdate.PhaseRollbackChecking
+	if got := strings.Join(statusLines(cfg, st, "sha256:old", outWindow), "\n"); !strings.Contains(got, "HA is held at sha256:old") {
+		t.Errorf("rollback-checking status lacks the held line:\n%s", got)
+	}
+}
