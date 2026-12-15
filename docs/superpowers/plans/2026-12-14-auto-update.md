@@ -38,8 +38,10 @@
 - **G11. The rollback's recreate is the same HA-half as the update's**, so it also runs the warning-only `applyIngress`. The restored `/config` holds the same panels, so the sync does not restart HA.
 - **G12. A failed state-file write during a run is reported as a progress line and the run goes on.** Only an interruption at that moment would need the lost phase.
 - **G13. Lock with no `$SNAP_COMMON`** (a dev run outside the snap): `TryAcquire("")`/`Acquire("")` lock nothing and return a nil lock.
+- **G14. A manual `update` or `rollback` ends an unfinished auto-update run** (plan review finding 1). The spec is silent. Both commands hold the lock and replace HA themselves, so they set the phase to idle, drop the run record and remove the run's `.partial` files (best effort). Otherwise HA is then on neither the run's old nor its candidate digest, so the next recovery (the daemon's within about 10 s, or the tick's) would take the rollback path. That would re-pin the old digest and restore the run's snapshot over `/config`, undoing the command, against D23 ("I want the latest now"). Pinned by `TestManualCommandsEndAnUnfinishedRun`, with mutations M28 and M28b.
+- **G15. The state file is mode 0644** (plan review finding 2). `os.CreateTemp` makes 0600, so `Save` chmods the temp file before the rename, and `status` can read it without `sudo`. The running digest needs docker, and the snap settings may need root, so the README and Task 19 run `status` with `sudo`. The D17 busy text stays verbatim. Pinned by `TestSaveLoadRoundTrip`, with mutation S1.
 
-**Pre-check (done while writing this plan, 2026-12-15):** every code block below was applied in task order to a scratch copy of 7f42018. After each task, `gofmt -l .` was empty and `go vet ./...` and `go test ./...` were green. With only its test files applied on the previous task's state, every task (1–16) failed as its "see it fail" step says. The final tree equals the one these blocks produce. Each mutation in Task 18 turned its named tests red, and each reverted clean. This is no substitute for Task 18.
+**Pre-check (done while writing this plan, 2026-12-15):** every code block below was applied in task order to a scratch copy of 7f42018. After each task, `gofmt -l .` was empty and `go vet ./...` and `go test ./...` were green. With only its test files applied on the previous task's state, every task (1–16) failed as its "see it fail" step says. The final tree equals the one these blocks produce. Each mutation in Task 18 turned its named tests red, and each reverted clean. This is no substitute for Task 18. **Plan review fix wave (2e6dc66 → this revision):** the seven findings were fixed in the same scratch copy, each fix folded into its task. The whole replay (tests-only red, then green, after every task) ran again on the result, as did the new mutations (M14b, M15b, M19b, M28, M28b, R1, S1).
 
 **Verified upstream while planning (spec "left to the builder"):** HA `stable` is 2026.12.2 (released 2026-12-10). `homeassistant/bootstrap.py` at that tag still has the four recovery-mode lines that V1 names. Line 380: `"Failed to parse configuration.yaml: %s. Activating recovery mode"` (error). Line 398: `"Unable to set up core integrations. Activating recovery mode"` (warning). Line 408: `"Detected that %s did not load. Activating recovery mode"` (warning). Line 524: `"… (storage version %s > %s); activating recovery mode; on-disk data …"` (error). Line 430 is `_LOGGER.info("Starting in recovery mode")`. HA's log format is `"%(asctime)s %(levelname)s (%(threadName)s) [%(name)s] %(message)s"`, and HA logs to stderr. `TestScanLog` carries the four lines.
 
@@ -88,16 +90,16 @@
 | T7a | 12 | `TestUpdateRecreateFailures` |
 | T8 | 12 | `TestUnhealthyRollsBack` |
 | T9 | 12 | `TestUnhealthyRollbackSuspends` |
-| T10 | 11, 13, 14 | `TestRecoveryStep`, `TestTickRecovery`, `TestTickLeavesALiveRunAlone` |
-| T10a | 13 | `TestDaemonRecoveryRollsBackWithoutPull`, `TestDaemonRecoveryRepinsOldContainer`, `TestDaemonRecoveryLeavesCheckToTheTick` |
+| T10 | 11, 12, 13, 14 | `TestRecoveryStep`, `TestTickRecovery`, `TestTickLeavesALiveRunAlone`, `TestTickRereadsTheStateUnderTheLock` (R3), `TestRollbackLineFollowsTheSavedPhase` (S24) |
+| T10a | 13 | `TestDaemonRecoveryRollsBackWithoutPull`, `TestDaemonRecoveryRepinsOldContainer`, `TestDaemonRecoveryLeavesCheckToTheTick`, `TestDaemonReconcileCreatesWithoutPull` |
 | T11 | 10, 12 | `TestSnapshotsToPrune`, `TestImagesToRemove`, `TestCleanupCallSites`, `TestUpdatePrunesSnapshots` |
 | T12 | 4, 13, 14 | `TestTryAcquireBusyNamesHolder`, `TestAcquireBlocksUntilRelease`, `TestReleaseFreesTheLock`, `TestDaemonLockOrder`, `TestTakeCLILockBusy` |
-| T13 | 15 | `TestManualUpdateClearsAutoPin`, `TestManualUpdateKeepsUserPin`, `TestManualRollbackClearsAutoPin` |
-| T14 | 3 | `TestLoadMissingIsZero`, `TestSaveLoadRoundTrip` |
+| T13 | 15 | `TestManualUpdateClearsAutoPin`, `TestManualUpdateKeepsUserPin`, `TestManualRollbackClearsAutoPin`, `TestManualCommandsEndAnUnfinishedRun` (G14) |
+| T14 | 3 | `TestLoadMissingIsZero`, `TestSaveLoadRoundTrip` (also the 0644 mode, G15) |
 | T15 | 16 | `TestAutoUpdateApps` |
 | T16 | 12, 14 | `TestAssumeRunning`, `TestSimulateUnhealthy`, `TestParseRunArgs` |
 | T17 | 7 | `TestSnapshotIsAtomic`, `TestSnapshotArgs`, `TestParseLatestIgnoresPartials` |
-| T18 | 6 | `TestNoPullIfPresent`, `TestPullsWithoutTheFlag` |
+| T18 | 6, 13, 15 | `TestNoPullIfPresent`, `TestPullsWithoutTheFlag`; at launcher level, the default-off flag: the `pull registry:stable` in `TestManualUpdateClearsAutoPin`; the daemon's flag: `TestDaemonReconcileCreatesWithoutPull` |
 | T19 | 5 | `TestRepoDigestFiltersByRepository`, `TestContainerRepoDigest` |
 | T20 | 5, 9 | `TestExecRunnerCombinedOutputReadsStderr`, `TestCheckHealthReadsStderrThroughRealRunner` |
 | reviewer note 1 (rehearsal: old == candidate) | 11, 13 | the "rehearsal" rows of `TestRecoveryStep` and `TestTickRecovery` |
@@ -203,10 +205,16 @@ func TestParseWindow(t *testing.T) {
 }
 
 // D2: auto-update joins the namespaces the launcher reads from snapctl.
+// Containment, not equality: W-15 adds "ha-api" to the same list.
 func TestNamespacesIncludeAutoUpdate(t *testing.T) {
-	want := []string{"image", "docker", "ingress", "addons", "auto-update"}
-	if strings.Join(Namespaces, ",") != strings.Join(want, ",") {
-		t.Errorf("Namespaces = %v, want %v", Namespaces, want)
+	have := map[string]bool{}
+	for _, ns := range Namespaces {
+		have[ns] = true
+	}
+	for _, ns := range []string{"image", "docker", "ingress", "addons", "auto-update"} {
+		if !have[ns] {
+			t.Errorf("Namespaces = %v, missing %q", Namespaces, ns)
+		}
 	}
 }
 ```
@@ -560,7 +568,7 @@ git commit -m "feat(autoupdate): window occurrence in docker.timezone or local t
 - Create: `internal/autoupdate/state.go`, `internal/autoupdate/state_test.go`
 
 **Interfaces:**
-- Produces: `autoupdate.Phase` with `PhaseIdle` (""), `PhaseStopped`, `PhaseSnapshotted`, `PhaseUnpinned`, `PhaseRecreating`, `PhaseChecking`, `PhaseRollingBack`, `PhaseRollbackChecking`; `autoupdate.Result` with `ResultUpToDate`, `ResultSkipped`, `ResultUpdated`, `ResultRolledBack`, `ResultSuspended`, `ResultInterrupted`, `ResultTransient` and `(Result).Completes() bool`; `RunRecord{Old, Candidate, Snapshot string; Unpinned bool}`; `LastRun{At; Result; Message}`; `BadDigest{Digest; At}`; `State{LastRun *LastRun; WindowDone *time.Time; Phase; Run *RunRecord; AutoPin string; Bad *BadDigest; Previous string; Suspended bool}` with `Idle() bool`; `Load(path) (State, error)`; `Save(path, State) error`.
+- Produces: `autoupdate.Phase` with `PhaseIdle` (""), `PhaseStopped`, `PhaseSnapshotted`, `PhaseUnpinned`, `PhaseRecreating`, `PhaseChecking`, `PhaseRollingBack`, `PhaseRollbackChecking`; `autoupdate.Result` with `ResultUpToDate`, `ResultSkipped`, `ResultUpdated`, `ResultRolledBack`, `ResultSuspended`, `ResultInterrupted`, `ResultTransient` and `(Result).Completes() bool`; `RunRecord{Old, Candidate, Snapshot string; Unpinned bool}`; `LastRun{At; Result; Message}`; `BadDigest{Digest; At}`; `State{LastRun *LastRun; WindowDone *time.Time; Phase; Run *RunRecord; AutoPin string; Bad *BadDigest; Previous string; Suspended bool}` with `Idle() bool`; `Load(path) (State, error)`; `Save(path, State) error`, which writes mode 0644 (G15).
 
 - [ ] **Step 1: Write the failing test.** Create `internal/autoupdate/state_test.go`:
 
@@ -604,6 +612,9 @@ func TestSaveLoadRoundTrip(t *testing.T) {
 	}
 	if err := Save(path, want); err != nil {
 		t.Fatal(err)
+	}
+	if fi, err := os.Stat(path); err != nil || fi.Mode().Perm() != 0o644 {
+		t.Errorf("state file mode %v (%v), want 0644 so status reads it without sudo", fi.Mode().Perm(), err)
 	}
 	got, err := Load(path)
 	if err != nil {
@@ -746,6 +757,11 @@ func Save(path string, s State) error {
 		return err
 	}
 	defer os.Remove(tmp.Name()) // no-op after the rename
+	// CreateTemp makes 0600; status is readable without sudo (D20).
+	if err := tmp.Chmod(0o644); err != nil {
+		tmp.Close()
+		return err
+	}
 	if _, err := tmp.Write(append(raw, '\n')); err != nil {
 		tmp.Close()
 		return err
@@ -2863,7 +2879,7 @@ git commit -m "feat(autoupdate): D13 recovery table by phase and the container t
 Sequence (D12). After the stop, `update` writes each phase to the state file *before* its step:
 `stopped` → `stop -t 120` → snapshot → `snapshotted` → (`unpinned`: `snapctl unset` + `cfg.ImageDigest=""`) → `recreating` → `recreateHA(force)` → digest check → `checking` → health.
 The `removeWatch` wrapper tells a failure before the `rm` from one after it. A failure before the rm aborts: start HA, re-pin, transient. A failure after it, or a wrong digest, rolls back.
-The rollback path pins `image.digest=<old>` *before* the `rm`. It restores `RunRecord.Snapshot` (this run's), never the newest, and recreates with `NoPullIfPresent`.
+`rollbackPath` saves phase `rolling-back` *before* it prints `rolling back to …`, so stopping the run on that line (device step S24) leaves a state that recovery rolls back from. `TestRollbackLineFollowsTheSavedPhase` pins this. The rollback path pins `image.digest=<old>` *before* the `rm`. It restores `RunRecord.Snapshot` (this run's), never the newest, and recreates with `NoPullIfPresent`.
 
 - [ ] **Step 1: Write the failing tests.** Extend the fake:
 
@@ -3159,6 +3175,36 @@ func TestUnhealthyRollsBack(t *testing.T) {
 	}
 	if u.st.AutoPin != "sha256:old" || u.st.Bad == nil || u.st.Bad.Digest != "sha256:new" || !u.st.Idle() {
 		t.Errorf("state %+v, want autoPin old, bad new, idle", u.st)
+	}
+}
+
+// phaseAtLine records the saved phase when a progress line containing
+// marker is written.
+type phaseAtLine struct {
+	marker, path string
+	seen         autoupdate.Phase
+	hit          bool
+}
+
+func (w *phaseAtLine) Write(p []byte) (int, error) {
+	if !w.hit && bytes.Contains(p, []byte(w.marker)) {
+		st, _ := autoupdate.Load(w.path)
+		w.seen, w.hit = st.Phase, true
+	}
+	return len(p), nil
+}
+
+// D13, device step S24: "rolling back to" is printed only once phase
+// rolling-back is saved, so stopping the run on that line leaves a state
+// recovery rolls back from.
+func TestRollbackLineFollowsTheSavedPhase(t *testing.T) {
+	f := auBox("sha256:new")
+	u, _ := newTestUpdater(t, f, `{}`, autoupdate.State{}, map[healthPurpose]bool{healthRollback: true})
+	w := &phaseAtLine{marker: "rolling back to", path: u.statePath}
+	u.out = w
+	u.check()
+	if !w.hit || w.seen != autoupdate.PhaseRollingBack {
+		t.Errorf("at the \"rolling back to\" line the saved phase is %q (printed %v), want rolling-back", w.seen, w.hit)
 	}
 }
 
@@ -3583,8 +3629,10 @@ func (u *updater) rollback(reason string) outcome {
 // idempotent, so recovery may redo it. ok=false carries the failure.
 func (u *updater) rollbackPath(reason string) (outcome, bool) {
 	rec := *u.st.Run
-	u.progress("rolling back to %s: %s", rec.Old, reason)
 	u.setPhase(autoupdate.PhaseRollingBack)
+	// After the save: device step S24 stops the run on this line, and
+	// recovery must then find phase rolling-back.
+	u.progress("rolling back to %s: %s", rec.Old, reason)
 	u.repin()
 	if exists, _ := u.cli.Exists(dockerargs.ContainerName); exists {
 		if err := u.cli.Remove(dockerargs.ContainerName); err != nil {
@@ -3846,6 +3894,29 @@ func TestDaemonRecoveryRollsBackWithoutPull(t *testing.T) {
 		if st.Phase != autoupdate.PhaseRollbackChecking {
 			t.Errorf("%s: phase %q, want rollback-checking (the tick checks)", tc.phase, st.Phase)
 		}
+	}
+}
+
+// T10a (D26, M15b): the daemon's own reconcile creates HA without a pull.
+// The restore fails once, so the rollback path stops with HA removed; the
+// daemon's start reconcile must then create HA from the local
+// registry@old, not pull it (the registry may be what is broken).
+func TestDaemonReconcileCreatesWithoutPull(t *testing.T) {
+	f, path, cfg := daemonBox(t, inPhase(autoupdate.PhaseRollingBack, recRun), "candidate", `{}`)
+	restore := strings.Join(backup.RestoreArgs("homeassistant-config", haRegistry+"@sha256:old", snapName), " ")
+	f.failOnce = map[string]error{restore: errors.New("no space left on device")}
+	daemonStart(t, f, path, cfg)
+	if n := f.count(prefixRunHA); n != 1 {
+		t.Fatalf("HA created %d times, want once by the daemon's reconcile; calls:\n%s", n, strings.Join(f.calls, "\n"))
+	}
+	if run := f.calls[indexOfCall(f.calls, prefixRunHA)]; !strings.HasSuffix(run, haRegistry+"@sha256:old") {
+		t.Errorf("HA created from %q, want registry@sha256:old", run)
+	}
+	if f.count("pull ") != 0 {
+		t.Errorf("the daemon's reconcile pulled; calls:\n%s", strings.Join(f.calls, "\n"))
+	}
+	if st, _ := autoupdate.Load(path); st.Phase != autoupdate.PhaseRollingBack {
+		t.Errorf("phase %q, want rolling-back (the tick redoes the rollback)", st.Phase)
 	}
 }
 
@@ -4422,6 +4493,27 @@ func TestTickLeavesALiveRunAlone(t *testing.T) {
 	}
 }
 
+// T10 (D13 R3, M14b): an unfinished run that someone else finished while
+// the tick waited for the lock: the state re-read under the lock is idle,
+// so the tick does nothing; with auto-update off and outside the window
+// it must not fall through to a check.
+func TestTickRereadsTheStateUnderTheLock(t *testing.T) {
+	r := newTickRig(t, `{"docker":{"timezone":"UTC"}}`, inPhase(autoupdate.PhaseChecking, recRun), outWindow, "sha256:new")
+	lockOnly := r.deps.tryLock
+	r.deps.tryLock = func() (func(), lock.Holder, error) {
+		if err := autoupdate.Save(r.path, autoupdate.State{}); err != nil { // the other holder finished
+			t.Fatal(err)
+		}
+		return lockOnly()
+	}
+	if err := runTick(r.deps); err != nil {
+		t.Fatal(err)
+	}
+	if r.updaters != 0 || r.out.Len() != 0 || len(r.f.calls) != 0 {
+		t.Errorf("updaters %d, output %q, calls %q; want nothing", r.updaters, r.out.String(), r.f.calls)
+	}
+}
+
 // T3 (D5, D21, M9): a completed run sets windowDone to the occurrence
 // start; a transient one does not; each prints exactly one summary line.
 func TestTickWindowDone(t *testing.T) {
@@ -4928,7 +5020,8 @@ git commit -m "feat(launcher): auto-update tick/run/status; mutating commands ta
 - Modify: `cmd/launcher/main.go`. It gets `runUpdate`, `runRollback` takes `snapctler` and the state path, and `snapctlSet` is deleted.
 
 **Interfaces:**
-- Produces: `runUpdate(cli *docker.Client, cfg config.Config, sc snapctler, statePath string) error`; `runRollback(cli *docker.Client, cfg config.Config, sc snapctler, statePath string) error`.
+- Produces: `runUpdate(cli *docker.Client, cfg config.Config, sc snapctler, statePath string) error`; `runRollback(cli *docker.Client, cfg config.Config, sc snapctler, statePath string) error`; `forgetRun(cli *docker.Client, cfg config.Config, st *autoupdate.State)`, which ends an unfinished run (G14).
+- Consumes: `recRun`, `inPhase` (Task 13), `daemonRecover` (Task 13), `auBox`, `fakeSnapctl`, `keyPullStable` (Task 12).
 
 - [ ] **Step 1: Write the failing tests.** Create `cmd/launcher/manual_test.go`:
 
@@ -4936,6 +5029,7 @@ git commit -m "feat(launcher): auto-update tick/run/status; mutating commands ta
 package main
 
 import (
+	"bytes"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -4963,7 +5057,8 @@ func TestManualUpdateClearsAutoPin(t *testing.T) {
 	if err := runUpdate(docker.NewWithRunner(f), mustParse(t, `{"image":{"digest":"sha256:old"}}`), fakeSnapctl{f}, path); err != nil {
 		t.Fatal(err)
 	}
-	inOrder(t, f.calls, "<snapctl unset image.digest>", prefixSnap, prefixRunHA)
+	// The pull proves the manual path keeps NoPullIfPresent off (D26, M19b).
+	inOrder(t, f.calls, "<snapctl unset image.digest>", prefixSnap, keyPullStable, prefixRunHA)
 	if run := f.calls[indexOfCall(f.calls, prefixRunHA)]; !strings.HasSuffix(run, haRegistry+":stable") {
 		t.Errorf("HA recreated from %q, want registry:stable", run)
 	}
@@ -5003,6 +5098,48 @@ func TestManualRollbackClearsAutoPin(t *testing.T) {
 	}
 	if st, _ := autoupdate.Load(path); st.AutoPin != "" || st.Suspended {
 		t.Errorf("state %+v, want autoPin and suspended cleared", st)
+	}
+}
+
+// G14 (D23, M28): a manual update or rollback ends an unfinished run.
+// Phase rollback-checking with HA on neither the run's old nor its
+// candidate digest would otherwise send the daemon's recovery down the
+// rollback path, undoing the manual command and restoring the run's
+// snapshot over /config.
+func TestManualCommandsEndAnUnfinishedRun(t *testing.T) {
+	partials := strings.Join(backup.RemovePartialArgs(haRegistry+"@sha256:old", snapName), " ")
+	for _, tc := range []struct {
+		name string
+		run  func(f *fakeRunner, path string) error
+	}{
+		{"update", func(f *fakeRunner, path string) error {
+			return runUpdate(docker.NewWithRunner(f), mustParse(t, `{"image":{"digest":"sha256:old"}}`), fakeSnapctl{f}, path)
+		}},
+		{"rollback", func(f *fakeRunner, path string) error {
+			f.outputs[strings.Join(backup.ListArgs(haRegistry+"@sha256:old"), " ")] = "manual-20261215-040000.tar.gz\nmanual-20261215-040000.image"
+			f.outputs[strings.Join(backup.ReadMetaArgs(haRegistry+"@sha256:old", "manual-20261215-040000"), " ")] = "sha256:manual"
+			return runRollback(docker.NewWithRunner(f), mustParse(t, `{"image":{"digest":"sha256:old"}}`), fakeSnapctl{f}, path)
+		}},
+	} {
+		f := auBox("sha256:new")
+		st := inPhase(autoupdate.PhaseRollbackChecking, recRun)
+		st.AutoPin = "sha256:old"
+		path := savedState(t, st)
+		if err := tc.run(f, path); err != nil {
+			t.Fatalf("%s: %v", tc.name, err)
+		}
+		got, _ := autoupdate.Load(path)
+		if !got.Idle() || got.Run != nil {
+			t.Errorf("%s: phase %q, run %+v; want idle with no run", tc.name, got.Phase, got.Run)
+		}
+		if tc.name == "update" && indexOfCall(f.calls, partials) < 0 {
+			t.Errorf("%s: the run's partial snapshot files were not removed", tc.name)
+		}
+		// The daemon's next start finds nothing to recover.
+		before := len(f.calls)
+		if _, noPull := daemonRecover(docker.NewWithRunner(f), mustParse(t, `{}`), fakeSnapctl{f}, path, &bytes.Buffer{}); noPull || len(f.calls) != before {
+			t.Errorf("%s: the daemon recovered after the manual command: %q", tc.name, f.calls[before:])
+		}
 	}
 }
 ```
@@ -5059,7 +5196,7 @@ Expected: build failure, `undefined: runUpdate`.
  	case "check-config":
  		if err := preflightContainer(cli, cfg); err != nil {
  			return err
-@@ -400,7 +392,35 @@ func snapshotAs(cli *docker.Client, cfg config.Config, name, digest string) erro
+@@ -400,7 +392,47 @@ func snapshotAs(cli *docker.Client, cfg config.Config, name, digest string) erro
  	return nil
  }
  
@@ -5067,11 +5204,23 @@ Expected: build failure, `undefined: runUpdate`.
 +// runUpdate is the manual update: "I want the latest now" (D23). It first
 +// clears the auto-update memory (bad, suspended) and lifts an auto pin, in
 +// snapd and in the loaded config, then snapshots and force-reconciles.
++// forgetRun ends an unfinished auto-update run. A manual update or
++// rollback holds the lock and replaces HA itself, so no recovery may redo
++// or undo anything after it (W-18 D23; plan G14). The run's partial
++// snapshot files are removed, best effort.
++func forgetRun(cli *docker.Client, cfg config.Config, st *autoupdate.State) {
++	if st.Run != nil {
++		_ = cli.Run(backup.RemovePartialArgs(dockerargs.ImageRef(cfg), st.Run.Snapshot))
++	}
++	st.Phase, st.Run = autoupdate.PhaseIdle, nil
++}
++
 +func runUpdate(cli *docker.Client, cfg config.Config, sc snapctler, statePath string) error {
 +	st, err := autoupdate.Load(statePath)
 +	if err != nil {
 +		return err
 +	}
++	forgetRun(cli, cfg, &st)
 +	if st.AutoPin != "" && cfg.ImageDigest == st.AutoPin {
 +		if err := sc.Unset("image.digest"); err != nil {
 +			return fmt.Errorf("snapctl unset image.digest: %w", err)
@@ -5096,7 +5245,7 @@ Expected: build failure, `undefined: runUpdate`.
  	image := dockerargs.ImageRef(cfg)
  	lsout, err := cli.Capture(backup.ListArgs(image))
  	if err != nil {
-@@ -420,13 +440,20 @@ func runRollback(cli *docker.Client, cfg config.Config) error {
+@@ -420,13 +452,21 @@ func runRollback(cli *docker.Client, cfg config.Config) error {
  		return err
  	}
  	if digest != "" {
@@ -5111,6 +5260,7 @@ Expected: build failure, `undefined: runUpdate`.
 +	// The pin is now the user's, not auto-update's (D23).
 +	if st, err := autoupdate.Load(statePath); err == nil && statePath != "" {
 +		st.AutoPin, st.Suspended = "", false
++		forgetRun(cli, cfg, &st)
 +		if err := autoupdate.Save(statePath, st); err != nil {
 +			fmt.Fprintln(os.Stderr, "warning: auto-update state:", err)
 +		}
@@ -5277,7 +5427,7 @@ git commit -m "feat(snap): auto-update command and hourly oneshot timer with a 9
 +- **A version you pinned wins:** with `image.digest` set by you, auto-update does nothing.
 +- **After a rollback, Home Assistant is held** at the previous digest (`image.digest` is set). It stays held when you turn auto-update off; `sudo home-assistant.update` returns to the channel and clears the auto-update memory.
 +- **A rollback that is itself unhealthy suspends auto-update.** `sudo home-assistant.update`, or turning auto-update off and on, resumes it.
-+- `home-assistant.auto-update status` shows the setting, the next window, the last result and any hold. Each night leaves one `auto-update:` line in `snap logs home-assistant.auto-update-timer`.
++- `sudo home-assistant.auto-update status` shows the setting, the next window, the last result, the running digest and any hold (without `sudo` it may lack the running digest). Each night leaves one `auto-update:` line in `snap logs home-assistant.auto-update-timer`.
 +- `sudo home-assistant.auto-update run` checks now, ignoring the window. For testing only: `--assume-running sha256:<64 hex>` takes the update path on an up-to-date box, and `--simulate-unhealthy` makes the post-update check fail, so the rollback runs.
 +- There is no notification in Home Assistant or on the phone yet.
 +- While an update runs, `reconcile`, `update`, `backup`, `rollback`, `install` and `ingress sync` refuse with the name of the running command; try again when it has finished.
@@ -5372,8 +5522,15 @@ Apply each edit below, run the named tests, and see **each named test** reported
 | N2 ★ | `internal/autoupdate/recovery.go` | in `PhaseRollbackChecking`, `if isOld { return StepCheckRollback }; return StepRollback` → `return StepCheckRollback` | `TestRecoveryStep`, `TestTickRecovery` (reviewer note 2) |
 | L1 ★ | `internal/lock/lock.go` | in `Release`, `err := l.f.Close()` → `err := error(nil)` | `TestReleaseFreesTheLock`, `TestAcquireBlocksUntilRelease` |
 | L2 | `internal/lock/lock.go` | in `TryAcquire`, `h := readHolder(f)` → `h := Holder{}` | `TestTryAcquireBusyNamesHolder` |
+| M14b ★ | `cmd/launcher/autoupdate_cmd.go` | `if !wasIdle && st.Idle() {` → `if false && !wasIdle && st.Idle() {` | `TestTickRereadsTheStateUnderTheLock` |
+| M15b | `cmd/launcher/autoupdate_recover.go` | in `daemonRecover`, the last `return u.cfg, true` → `return u.cfg, false` | `TestDaemonReconcileCreatesWithoutPull` |
+| M19b | `cmd/launcher/main.go` | in `reconcileSet`, `reconcileSetWith(cli, cfg, force, false)` → `reconcileSetWith(cli, cfg, force, true)` | `TestManualUpdateClearsAutoPin` |
+| M28 ★ | `cmd/launcher/main.go` | in `runUpdate`, delete `forgetRun(cli, cfg, &st)` | `TestManualCommandsEndAnUnfinishedRun` |
+| M28b ★ | `cmd/launcher/main.go` | in `runRollback`, delete `forgetRun(cli, cfg, &st)` | `TestManualCommandsEndAnUnfinishedRun` |
+| R1 | `cmd/launcher/autoupdate.go` | in `rollbackPath`, move `u.progress("rolling back to %s: %s", rec.Old, reason)` above `u.setPhase(autoupdate.PhaseRollingBack)` | `TestRollbackLineFollowsTheSavedPhase` |
+| S1 | `internal/autoupdate/state.go` | `if err := tmp.Chmod(0o644); err != nil {` → `if err := error(nil); err != nil {` | `TestSaveLoadRoundTrip` |
 
-Expected: all 33 red, and `git status --porcelain` empty afterwards.
+Expected: all 40 red, and `git status --porcelain` empty afterwards.
 
 - [ ] **Step 4: CI build.** The snap build is CI's: the PR build workflow publishes `latest/edge/pr<N>` per architecture. It is the check that core26's snapcraft accepts `daemon: oneshot` + `timer:` + `start-timeout:` (spec "left to the builder"). If the arm64 leg fails with a Launchpad digest mismatch (`snaps=0`), rerun the failed jobs: `gh run rerun --failed <run-id>`.
 
@@ -5389,7 +5546,7 @@ Run this only after Joachim's go for the deploy, by the acceptance worker. Use a
 
 **Baseline, before the refresh.** Record each of these:
 - `sudo docker inspect -f '{{.State.StartedAt}}' homeassistant`, and the same for every `ha-addon-*` container (`sudo docker ps -a --format '{{.Names}}'`).
-- `sudo snap get -d home-assistant`.
+- `sudo snap get -d home-assistant`, including `docker.network`. Under model A (unset), HA shares the host's network, so S16's `curl` inside the container reaches the host's `127.0.0.1:8123`. Under model B, run S16's check from the host side instead, against the published `:8123`. Note which model lav918 runs.
 - The backups volume: `sudo docker run --rm -v homeassistant-backups:/backups --entrypoint ls ghcr.io/home-assistant/home-assistant:stable -1 /backups`.
 - `sudo docker images --digests ghcr.io/home-assistant/home-assistant`.
 
@@ -5399,14 +5556,14 @@ Order and the output that proves each step:
 
 1. **S13 (S1).** Refresh to `latest/edge/pr<N>`.
    - `sudo snap get -d home-assistant` shows no `auto-update` key.
-   - `home-assistant.auto-update status` prints `auto-update: disabled`.
+   - `sudo home-assistant.auto-update status` prints `auto-update: disabled`. Also run it once *without* `sudo` and record what it prints (G15; snapctl as non-root is unverified). If that prints `disabled` after S14, or fails, record it as a `followUp`; it fails no step.
    - `sudo snap restart home-assistant.auto-update-timer`, then `snap logs home-assistant.auto-update-timer -n 20` shows no `auto-update:` line, and `sudo docker ps` shows no new container.
    - `systemctl show -p TimeoutStartUSec snap.home-assistant.auto-update-timer.service` prints `TimeoutStartUSec=1h 30min`.
    - `systemctl list-timers 'snap.home-assistant.*'` lists the timer.
 2. **S14 (S2).**
    - `sudo snap set home-assistant auto-update.window=25:00-03:00` fails with `auto-update.window="25:00-03:00": want HH:MM-HH:MM in 24-hour local time, e.g. 03:00-05:00`.
    - `sudo snap set home-assistant auto-update.enabled=true` succeeds. HA's `StartedAt` changes exactly once (D24).
-   - `home-assistant.auto-update status` prints `auto-update: enabled` and the next window.
+   - `sudo home-assistant.auto-update status` prints `auto-update: enabled` and the next window.
 3. **S15 (S3).** `sudo home-assistant.auto-update run` prints exactly one line `auto-update: up to date (sha256:…)`. The backups listing is unchanged, and so is HA's `StartedAt`.
 4. **S16 (S4).** `sudo docker exec homeassistant curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8123/manifest.json` prints `200`.
 5. **S17 + S18 (S5, S6), together.** Use two SSH sessions.
@@ -5418,7 +5575,7 @@ Order and the output that proves each step:
      - No `pull` progress follows the stop.
      - The backups listing has `auto-update-<ts>.tar.gz` and `.image`, and no `.partial`.
      - HA's `StartedAt` changed once, and every add-on's `StartedAt` is unchanged.
-     - `status` shows `last run: … updated: …`.
+     - `sudo home-assistant.auto-update status` shows `last run: … updated: …`.
      - The daemon journal shows it reconciled and followed logs after the run.
      - Then `sudo home-assistant.reconcile` succeeds while the daemon follows logs: the lock was released.
    - Record the first-200 seconds (spec risk "long first boot").
@@ -5426,11 +5583,11 @@ Order and the output that proves each step:
    - The output shows `rolling back to sha256:<running>: simulated by --simulate-unhealthy`, then one `auto-update: sha256:<stable> was unhealthy (simulated by --simulate-unhealthy); rolled back to sha256:<running> and snapshot auto-update-<ts>; …`.
    - `snap get home-assistant image.digest` = the running digest.
    - No pull follows the stop.
-   - `status` shows `bad: sha256:<stable> failed on <today>` and the line `HA is held at sha256:<running> after a failed update; `sudo home-assistant.update` returns to stable`.
+   - `sudo home-assistant.auto-update status` shows `bad: sha256:<stable> failed on <today>` and the line `HA is held at sha256:<running> after a failed update; `sudo home-assistant.update` returns to stable`.
 7. **S20 (S8).** `sudo home-assistant.auto-update run` prints one line `auto-update: sha256:<stable> failed on <date>; waiting for a newer one`. It does a manifest-only pull and touches no container: HA's `StartedAt` is unchanged.
 8. **S21 (S9).** `sudo home-assistant.update`.
    - `snap get home-assistant image.digest` → unset.
-   - `status` shows no `bad:` and no `held at` line.
+   - `sudo home-assistant.auto-update status` shows no `bad:` and no `held at` line.
    - HA runs `:stable` (`sudo docker inspect -f '{{.Config.Image}}' homeassistant` ends in `:stable`).
 9. **S22 (S10).** Repeat the step-5 rehearsal (without the session B part) until four rehearsed updates have succeeded in total (step 5 counts as one).
    - After the last one, the backups listing holds exactly 3 `auto-update-*.tar.gz` (and their `.image`s), no `.partial`, and every baseline `manual-*`/`pre-update-*` file.
@@ -5440,17 +5597,28 @@ Order and the output that proves each step:
     - Then `sudo snap restart home-assistant.auto-update-timer`, still inside the window, logs nothing new: `windowDone`.
 11. **S24 (S12), the interruption.**
     - Session A: `sudo home-assistant.auto-update run --assume-running sha256:000…000 --simulate-unhealthy 2>&1 | tee ~/au-s24.log`.
-    - Session B: `tail -f ~/au-s24.log | grep -m1 'rolling back to'`. As soon as it prints, `cat /var/snap/home-assistant/common/launcher.lock` gives the holder's PID. Run `sudo kill <pid>` (SIGTERM, as a snap refresh would send).
-    - Within 10 s, `snap logs home-assistant.daemon` shows `auto-update progress: recovering an interrupted run: phase rolling-back, …`.
+    - Session B: `tail -f ~/au-s24.log | grep -m1 'rolling back to'`. The run prints that line only after it has saved phase `rolling-back` (Task 12). Before the kill, confirm it: `sudo grep '"phase"' /var/snap/home-assistant/common/auto-update/state.json` prints `"phase": "rolling-back",`. Then `cat /var/snap/home-assistant/common/launcher.lock` gives the holder's PID. Run `sudo kill <pid>` (SIGTERM, as a snap refresh would send).
+    - The daemon has been waiting for the lock since the run stopped HA (its log follow ended, and systemd restarted it). Within 10 s of the kill, `snap logs home-assistant.daemon` shows `auto-update progress: recovering an interrupted run: phase rolling-back, …`.
     - HA comes up on the old digest with no pull. `sudo docker exec homeassistant ls /config` shows a complete config (`configuration.yaml`, `.storage`).
-    - `home-assistant.auto-update status` shows `phase: rollback-checking`.
-    - Then `sudo snap restart home-assistant.auto-update-timer`. Its journal ends in one `auto-update: … rolled back to …` line, and `status` shows phase idle.
+    - `sudo home-assistant.auto-update status` shows `phase: rollback-checking`.
+    - Then `sudo snap restart home-assistant.auto-update-timer`. Its journal ends in one `auto-update: … rolled back to …` line, and `sudo home-assistant.auto-update status` shows no `phase:` line (idle).
     - Clean up with `sudo home-assistant.update`.
-12. **S25 (S13), opportunistic.** If upstream moves `stable` during acceptance, lav918 updates itself in the window. The timer journal shows the progress lines and `auto-update: updated sha256:<old> → sha256:<new>; healthy, …`, and `status` shows the new running digest. Otherwise leave the step open on the item with that reason.
+12. **S25 (S13), opportunistic.** If upstream moves `stable` during acceptance, lav918 updates itself in the window. The timer journal shows the progress lines and `auto-update: updated sha256:<old> → sha256:<new>; healthy, …`, and `sudo home-assistant.auto-update status` shows the new running digest. Otherwise leave the step open on the item with that reason.
 
-Record anything noticed as a `followUp` on the item before passing the last step. This includes the HA persistent notification follow-up the controller ruled on 2026-12-15 (W-18 results through W-15's facility, after both merge; D22).
+Record anything noticed as a `followUp` on the item before passing the last step. The HA persistent notification follow-up (D22, via W-15's facility after both merge) is already on the item as F1.
 
 ---
+
+## Merging with W-15 (`feat/ingress-reload`)
+
+W-15 is specified (spec `2026-12-15-ingress-reload-design.md` on its branch) but not built. Whichever branch merges second adapts to these lines. Each item gives the W-18 side and the W-15 side.
+
+1. **Config namespaces.** W-18 Task 1 moves `snapConfigJSON`'s namespace list into `config.Namespaces` (`internal/config/autoupdate.go`). W-15 D7 adds `ha-api` to that list (`main.go:48` on main). On merge, `ha-api` goes into `config.Namespaces`. `TestNamespacesIncludeAutoUpdate` checks containment, so it stays green.
+2. **`applyIngress`'s signature.** W-18 Task 12's `recreateHA` is a new caller: `if _, err := applyIngress(u.cli, u.cfg, false, u.out); err != nil` (`cmd/launcher/autoupdate.go`). W-15 D8 changes `applyIngress` to a three-state result (`ingressNone`/`ingressReloaded`/`ingressRestarted`) and gives it HA's reconcile action. On merge, `recreateHA` passes the `act` it already holds from `reconcile.Reconcile` and keeps ignoring the result (warning-only, D12).
+3. **`reconcileSet` → `reconcileSetWith`.** W-18 Task 13 moves `reconcileSet`'s body into `reconcileSetWith(cli, cfg, force, haNoPull)`. W-15 changes the `applyIngress` call in that body. On merge, the change goes into `reconcileSetWith`; `reconcileSet` stays a one-line wrapper.
+4. **The head of `run()`.** W-18 Tasks 13–14 dispatch `daemon` and `auto-update` before `loadConfig`, then take the CLI lock for `lockedCommand`s. W-15 D5 dispatches `api-token` before `requireDocker`, as `validate` is. On merge, `api-token` stays outside `lockedCommand`: it touches no container.
+5. **`snap/snapcraft.yaml` and `cmd/launcher/snapcraft_test.go`.** W-18 Task 16 appends two apps that plug `docker` and `network`. W-15 D5 adds `network` to the daemon, reconcile, update, rollback and ingress apps, and appends an `api-token` app. Both only add lines next to each other; `TestAutoUpdateApps` checks only W-18's apps.
+6. **README.** Each adds its own section; no shared lines.
 
 ## Decision coverage (D1–D26)
 
@@ -5475,12 +5643,12 @@ Record anything noticed as a `followUp` on the item before passing the last step
 | D17 | one lock; non-blocking CLI and tick; blocking daemon that releases before logs | 4, 13, 14 |
 | D18 | keep `auto-update.keep` snapshots; never manual/pre-update/partial | 10, 12 |
 | D19 | image cleanup after every run that pulled | 5, 10, 12 |
-| D20 | state file; `status` lines and the hold hint | 3, 14, 17 |
+| D20 | state file (mode 0644, G15); `status` lines and the hold hint | 3, 14, 17 |
 | D21 | one `auto-update:` line per tick past gating; progress lines otherwise | 12, 14 |
 | D22 | no notification (README); follow-up after W-15 per the controller's 2026-12-15 ruling | 17, 19 |
-| D23 | manual update/rollback vs the auto-update memory | 15 |
+| D23 | manual update/rollback vs the auto-update memory; they end an unfinished run (G14) | 15 |
 | D24 | enabling costs one restart; disabling keeps the pin (README, status) | 14, 17 |
 | D25 | atomic snapshots for every caller | 7 |
 | D26 | `NoPullIfPresent` | 6, 12, 13 |
 
-Mutations M1–M27 → Task 18, with the plan's extra M11b, M17m, N1, N2, L1 and L2.
+Mutations M1–M27 → Task 18, with the plan's extra M11b, M14b, M15b, M17m, M19b, M28, M28b, N1, N2, R1, S1, L1 and L2.
