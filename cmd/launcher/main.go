@@ -45,7 +45,7 @@ func snapConfigJSON() ([]byte, error) {
 	// configure hook and rolls back the whole install. Query each config namespace
 	// and tolerate "unset" so an unconfigured install resolves to all-defaults.
 	merged := map[string]json.RawMessage{}
-	for _, ns := range []string{"image", "docker", "ingress", "addons"} {
+	for _, ns := range []string{"image", "docker", "ingress", "addons", "ha-api"} {
 		out, err := exec.Command("snapctl", "get", "-d", ns).Output()
 		if err != nil {
 			continue // namespace not set on this install → defaults apply
