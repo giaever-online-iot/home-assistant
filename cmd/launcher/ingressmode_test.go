@@ -10,6 +10,7 @@ import (
 	"github.com/giaever-online-iot/home-assistant/internal/config"
 	"github.com/giaever-online-iot/home-assistant/internal/docker"
 	"github.com/giaever-online-iot/home-assistant/internal/ingress"
+	"github.com/giaever-online-iot/home-assistant/internal/reconcile"
 )
 
 const (
@@ -125,7 +126,7 @@ func TestApplyIngressAutoSyncChecksMode(t *testing.T) {
 		f := haFake("2026.11.1", dirs...)
 		f.outputs[keyStorage] = storageUI
 		f.outputs["exec homeassistant cat "+ingressFilePath] = ingress.Render(ingress.MergedEntries(cfg))
-		if _, err := applyIngress(docker.NewWithRunner(f), cfg, false, io.Discard); err != nil {
+		if _, err := applyIngress(docker.NewWithRunner(f), cfg, false, haReconcile{Action: reconcile.ActionNone}, io.Discard); err != nil {
 			t.Errorf("%s: applyIngress: %v", tc.name, err)
 			continue
 		}
