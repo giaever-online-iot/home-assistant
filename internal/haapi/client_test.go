@@ -1,6 +1,7 @@
 package haapi
 
 import (
+	"bufio"
 	"context"
 	"crypto/tls"
 	"net"
@@ -298,6 +299,9 @@ func TestDiscoverMalformedTriesHTTPS(t *testing.T) {
 			if err != nil {
 				return
 			}
+			// A TLS listener answers after reading; writing first races the
+			// transport's idle-connection check.
+			bufio.NewReader(c).ReadString('\n')
 			c.Write([]byte("\x15\x03\x01\x00\x02\x02\x50"))
 			c.Close()
 		}
