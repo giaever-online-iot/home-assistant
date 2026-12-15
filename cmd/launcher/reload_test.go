@@ -9,6 +9,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"testing"
@@ -393,4 +395,59 @@ func TestApplyIngressLastPanelRemovedReloads(t *testing.T) {
 		t.Errorf("wrote %q, output %q", f.stdin[keyWriteIngress], buf.String())
 	}
 	noTokenInDocker(t, "last panel", f)
+}
+
+// failMarkOn makes the marker target a non-empty directory the moment the
+// request is made, so the 401/403 that follows cannot write its marker (even
+// as root). It is done at request time because a marker that exists before
+// the decision would stop the request altogether.
+type failMarkOn struct {
+	*fakeHAClient
+	dir string
+}
+
+func (f failMarkOn) State(ctx context.Context) (string, haapi.Outcome) {
+	os.MkdirAll(filepath.Join(f.dir, "marker", "x"), 0o700)
+	return f.fakeHAClient.State(ctx)
+}
+
+func (f failMarkOn) CallService(ctx context.Context, d, s string, data any) haapi.Outcome {
+	os.MkdirAll(filepath.Join(f.dir, "marker", "x"), 0o700)
+	return f.fakeHAClient.CallService(ctx, d, s, data)
+}
+
+// G5: a 401 whose marker cannot be written still restarts once, on one line
+// that says so.
+func TestApplyIngressMarkerWriteFailsOneLine(t *testing.T) {
+	unauth := haapi.Outcome{Kind: haapi.OutcomeUnauthorized, Status: 401}
+	for _, tc := range []struct {
+		name string
+		ha   *fakeHAClient
+	}{
+		{"State 401", &fakeHAClient{stateOut: unauth, callOut: haOK}},
+		{"call 401", &fakeHAClient{state: "RUNNING", stateOut: haOK, callOut: unauth}},
+	} {
+		dir := useFakeHA(t, tc.ha, true)
+		newHAClient = func(int, string) haClient { return failMarkOn{tc.ha, dir} }
+		f := changedFake("1.4.0")
+		var buf bytes.Buffer
+		res, err := applyIngress(docker.NewWithRunner(f), zwaveCfg, false, haNone, &buf)
+		if err != nil || res != ingressRestarted {
+			t.Fatalf("%s: %v, %v; want a restart", tc.name, res, err)
+		}
+		out := buf.String()
+		if n := f.count(keyRestart); n != 1 {
+			t.Errorf("%s: %d restart(s), want 1", tc.name, n)
+		}
+		if n := strings.Count(out, "restarting Home Assistant"); n != 1 || strings.Count(out, "\n") != 1 {
+			t.Errorf("%s: output %q, want exactly one restart line", tc.name, out)
+		}
+		if !strings.Contains(out, "the marker could not be written") {
+			t.Errorf("%s: output %q lacks the marker-write failure", tc.name, out)
+		}
+		if strings.Contains(out, w15Token) {
+			t.Errorf("%s: output carries the token", tc.name)
+		}
+		noTokenInDocker(t, tc.name, f)
+	}
 }
