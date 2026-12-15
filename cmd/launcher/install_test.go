@@ -122,6 +122,9 @@ type fakeRunner struct {
 	checks  map[string]bool
 	calls   []string
 	stdin   map[string]string // the last stdin piped to each StreamIn key
+	// W-18: Stream fails for a call starting with a key; CombinedOutput answers.
+	streamErrs map[string]error
+	combined   map[string]string
 }
 
 func (f *fakeRunner) record(args []string) string {
@@ -133,7 +136,21 @@ func (f *fakeRunner) Output(args ...string) (string, error) {
 	k := f.record(args)
 	return f.outputs[k], f.errs[k]
 }
-func (f *fakeRunner) Stream(args ...string) error { f.record(args); return nil }
+func (f *fakeRunner) Stream(args ...string) error {
+	k := f.record(args)
+	for prefix, err := range f.streamErrs {
+		if strings.HasPrefix(k, prefix) {
+			return err
+		}
+	}
+	return nil
+}
+
+// CombinedOutput answers from combined (docker logs; W-18 D10).
+func (f *fakeRunner) CombinedOutput(args ...string) (string, error) {
+	k := f.record(args)
+	return f.combined[k], f.errs[k]
+}
 
 // StreamIn records the call and its stdin. A `docker exec -i <c> sh -c 'cat >
 // <path>'` write lands the file: later `cat` reads return it trimmed (as

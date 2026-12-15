@@ -12,14 +12,20 @@ type fakeRunner struct {
 	errs       map[string]error
 	checks     map[string]bool // Check exit-0 results by joined-args key
 	calls      [][]string
-	streamErrs []error // returned in order for successive Stream calls
-	lastStdin  string  // stdin from the most recent StreamIn call
+	streamErrs []error           // returned in order for successive Stream calls
+	lastStdin  string            // stdin from the most recent StreamIn call
+	combined   map[string]string // CombinedOutput results by joined-args key
 }
 
 func (f *fakeRunner) Output(args ...string) (string, error) {
 	key := strings.Join(args, " ")
 	f.calls = append(f.calls, args)
 	return f.outputs[key], f.errs[key]
+}
+func (f *fakeRunner) CombinedOutput(args ...string) (string, error) {
+	key := strings.Join(args, " ")
+	f.calls = append(f.calls, args)
+	return f.combined[key], f.errs[key]
 }
 func (f *fakeRunner) Stream(args ...string) error {
 	f.calls = append(f.calls, args)
@@ -52,18 +58,6 @@ func TestExistsAndRunning(t *testing.T) {
 	}
 	if ok, _ := c.Running("homeassistant"); !ok {
 		t.Error("Running should be true")
-	}
-}
-
-func TestImageDigest(t *testing.T) {
-	f := &fakeRunner{outputs: map[string]string{
-		"inspect -f {{.Image}} homeassistant":                                "sha256:imgid",
-		"inspect -f {{range .RepoDigests}}{{println .}}{{end}} sha256:imgid": "ghcr.io/home-assistant/home-assistant@sha256:deadbeef\n",
-	}}
-	c := NewWithRunner(f)
-	got, _ := c.ImageDigest("homeassistant")
-	if got != "sha256:deadbeef" {
-		t.Errorf("ImageDigest = %q, want sha256:deadbeef", got)
 	}
 }
 

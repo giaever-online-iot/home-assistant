@@ -365,7 +365,7 @@ func applyReconcile(cli *docker.Client, cfg config.Config, force bool) error {
 func snapshot(cli *docker.Client, cfg config.Config, prefix string) (string, error) {
 	src := dockerargs.ConfigSource(cfg)
 	image := dockerargs.ImageRef(cfg)
-	digest, _ := cli.ImageDigest(dockerargs.ContainerName) // best-effort
+	digest, _ := cli.ContainerRepoDigest(dockerargs.ContainerName, cfg.ImageRegistry) // best-effort
 	name := prefix + "-" + time.Now().Format("20060102-150405")
 	if err := cli.Run(backup.SnapshotArgs(src, image, name, digest)); err != nil {
 		return "", fmt.Errorf("snapshot: %w", err)
