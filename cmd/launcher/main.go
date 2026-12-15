@@ -15,6 +15,7 @@ import (
 
 	"github.com/charmbracelet/lipgloss"
 
+	"github.com/giaever-online-iot/home-assistant/internal/autoupdate"
 	"github.com/giaever-online-iot/home-assistant/internal/backup"
 	"github.com/giaever-online-iot/home-assistant/internal/config"
 	"github.com/giaever-online-iot/home-assistant/internal/docker"
@@ -87,10 +88,6 @@ func runPruneConfig() error {
 	}
 	fmt.Fprintln(os.Stderr, "pruned empty snap config:", strings.Join(paths, " "))
 	return nil
-}
-
-func snapctlSet(key, value string) error {
-	return exec.Command("snapctl", "set", key+"="+value).Run()
 }
 
 // dockerSteps returns the ordered remediation commands for whichever docker
@@ -252,12 +249,7 @@ func run(cmd string) error {
 	case "reconcile":
 		return applyReconcile(cli, cfg, false)
 	case "update":
-		if _, err := snapshot(cli, cfg, "pre-update"); err != nil {
-			return err
-		}
-		// applyReconcile(force=true) pulls (streamed progress + bounded retry)
-		// before recreating the container, so no separate pull is needed here.
-		return applyReconcile(cli, cfg, true)
+		return runUpdate(cli, cfg, execSnapctl{}, autoUpdateStatePath())
 	case "backup":
 		name, err := snapshot(cli, cfg, "manual")
 		if err == nil {
@@ -265,7 +257,7 @@ func run(cmd string) error {
 		}
 		return err
 	case "rollback":
-		return runRollback(cli, cfg)
+		return runRollback(cli, cfg, execSnapctl{}, autoUpdateStatePath())
 	case "check-config":
 		if err := preflightContainer(cli, cfg); err != nil {
 			return err
@@ -400,7 +392,59 @@ func snapshotAs(cli *docker.Client, cfg config.Config, name, digest string) erro
 	return nil
 }
 
-func runRollback(cli *docker.Client, cfg config.Config) error {
+// forgetRun ends an unfinished auto-update run. A manual update or
+// rollback holds the lock and replaces HA itself, so no recovery may redo
+// or undo anything after it (W-18 D23; plan G14). The run's partial
+// snapshot files are removed, best effort.
+func forgetRun(cli *docker.Client, cfg config.Config, st *autoupdate.State) {
+	if st.Run != nil {
+		_ = cli.Run(backup.RemovePartialArgs(dockerargs.ImageRef(cfg), st.Run.Snapshot))
+	}
+	st.Phase, st.Run = autoupdate.PhaseIdle, nil
+}
+
+// runUpdate is the manual update: "I want the latest now" (D23). It first
+// clears the auto-update memory (bad, suspended) and lifts an auto pin, in
+// snapd and in the loaded config, then snapshots and force-reconciles. An
+// unfinished auto-update run is ended only after the recreate succeeds
+// (controller ruling): a failed update keeps the record for recovery.
+func runUpdate(cli *docker.Client, cfg config.Config, sc snapctler, statePath string) error {
+	st, err := autoupdate.Load(statePath)
+	if err != nil {
+		return err
+	}
+	// The run's snapshot was taken under the image ref as configured now,
+	// before the auto pin is lifted; forgetRun removes partials under it.
+	loaded := cfg
+	if st.AutoPin != "" && cfg.ImageDigest == st.AutoPin {
+		if err := sc.Unset("image.digest"); err != nil {
+			return fmt.Errorf("snapctl unset image.digest: %w", err)
+		}
+		cfg.ImageDigest = ""
+	}
+	st.AutoPin, st.Bad, st.Suspended = "", nil, false
+	if statePath != "" {
+		if err := autoupdate.Save(statePath, st); err != nil {
+			return err
+		}
+	}
+	if _, err := snapshot(cli, cfg, "pre-update"); err != nil {
+		return err
+	}
+	// applyReconcile(force=true) pulls (streamed progress + bounded retry)
+	// before recreating the container, so no separate pull is needed here.
+	if err := applyReconcile(cli, cfg, true); err != nil {
+		return err
+	}
+	forgetRun(cli, loaded, &st)
+	if statePath != "" {
+		return autoupdate.Save(statePath, st)
+	}
+	return nil
+}
+
+func runRollback(cli *docker.Client, cfg config.Config, sc snapctler, statePath string) error {
+	loaded := cfg // forgetRun removes the run's partials under the ref it was taken with
 	image := dockerargs.ImageRef(cfg)
 	lsout, err := cli.Capture(backup.ListArgs(image))
 	if err != nil {
@@ -420,15 +464,33 @@ func runRollback(cli *docker.Client, cfg config.Config) error {
 		return err
 	}
 	if digest != "" {
-		if err := snapctlSet("image.digest", digest); err != nil {
+		if err := sc.Set("image.digest", digest); err != nil {
 			return err
 		}
 		cfg.ImageDigest = digest
 	} else {
 		fmt.Fprintln(os.Stderr, "warning: snapshot has no recorded image digest; restoring config without pinning the image")
 	}
+	// The pin is now the user's, not auto-update's (D23).
+	st, loadErr := autoupdate.Load(statePath)
+	if loadErr == nil && statePath != "" {
+		st.AutoPin, st.Suspended = "", false
+		if err := autoupdate.Save(statePath, st); err != nil {
+			fmt.Fprintln(os.Stderr, "warning: auto-update state:", err)
+		}
+	}
 	fmt.Println("rolled back to:", name)
-	return applyReconcile(cli, cfg, true)
+	if err := applyReconcile(cli, cfg, true); err != nil {
+		return err
+	}
+	// The run ends only after the recreate succeeded (controller ruling).
+	if loadErr == nil && statePath != "" {
+		forgetRun(cli, loaded, &st)
+		if err := autoupdate.Save(statePath, st); err != nil {
+			fmt.Fprintln(os.Stderr, "warning: auto-update state:", err)
+		}
+	}
+	return nil
 }
 
 // daemonDeps are the daemon's start steps, injectable so the order is
