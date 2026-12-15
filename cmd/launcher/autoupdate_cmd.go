@@ -277,7 +277,10 @@ func lockedCommand(cmd string, args []string) bool {
 	case "reconcile", "update", "backup", "rollback", "install":
 		return true
 	case "ingress":
-		return len(args) > 0 && args[0] == "sync"
+		// Bare `ingress` is sync, which may restart HA or call the HA API
+		// (W-15 D8): during an auto-update health check that could read as
+		// unhealthy. Only `show` is read-only.
+		return len(args) == 0 || args[0] != "show"
 	}
 	return false
 }

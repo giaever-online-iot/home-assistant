@@ -299,7 +299,10 @@ func TestLockedCommand(t *testing.T) {
 		want bool
 	}{
 		{"reconcile", nil, true}, {"update", nil, true}, {"backup", nil, true}, {"rollback", nil, true},
-		{"install", []string{"hacs"}, true}, {"ingress", []string{"sync"}, true}, {"ingress", nil, false},
+		{"install", []string{"hacs"}, true}, {"ingress", []string{"sync"}, true},
+		// W-18 re-review 1: bare `ingress` is sync (it may restart HA or call
+		// the HA API since W-15); only `show` reads.
+		{"ingress", nil, true}, {"ingress", []string{"sync", "--force"}, true}, {"ingress", []string{"show"}, false},
 		{"check-config", nil, false}, {"cli", nil, false}, {"validate", nil, false}, {"prune-config", nil, false},
 		{"daemon", nil, false}, {"auto-update", []string{"status"}, false},
 	} {
