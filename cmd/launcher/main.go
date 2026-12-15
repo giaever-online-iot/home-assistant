@@ -12,6 +12,7 @@ import (
 	"strings"
 	"syscall"
 	"time"
+	_ "time/tzdata" // the auto-update window's zone, under strict confinement (W-18 D3)
 
 	"github.com/charmbracelet/lipgloss"
 

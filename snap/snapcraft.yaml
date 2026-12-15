@@ -101,6 +101,18 @@ apps:
   ingress:
     command: bin/launcher ingress
     plugs: [docker]
+  # W-18: opt-in automatic HA image updates (snap set auto-update.enabled=true).
+  auto-update:
+    command: bin/launcher auto-update
+    plugs: [docker, network]
+  # Ticks hourly; the launcher decides (window, once a night). A oneshot has
+  # no start limit unless set: 90m bounds a wedged docker call (D4, V2).
+  auto-update-timer:
+    command: bin/launcher auto-update tick
+    daemon: oneshot
+    timer: 00:00-24:00/24
+    start-timeout: 90m
+    plugs: [docker, network]
 
 parts:
   launcher:

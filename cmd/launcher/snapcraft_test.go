@@ -71,3 +71,40 @@ func TestConfigureHookPrunesAfterValidate(t *testing.T) {
 		t.Errorf("order is validate %d, prune-config %d, restart %d; want validate < prune-config < restart", validate, prune, restart)
 	}
 }
+
+// T15 (D4): the hourly oneshot timer app, with an explicit start timeout
+// (a oneshot has none by default, V2), and the command app; both plug
+// docker and network (the health probe).
+func TestAutoUpdateApps(t *testing.T) {
+	timer := snapcraftApp(t, "auto-update-timer")
+	for k, want := range map[string]string{
+		"command":       "bin/launcher auto-update tick",
+		"daemon":        "oneshot",
+		"timer":         "00:00-24:00/24",
+		"start-timeout": "90m",
+		"plugs":         "[docker, network]",
+	} {
+		if got := timer[k]; got != want {
+			t.Errorf("auto-update-timer %s = %q, want %q", k, got, want)
+		}
+	}
+	cmd := snapcraftApp(t, "auto-update")
+	if cmd["command"] != "bin/launcher auto-update" || cmd["plugs"] != "[docker, network]" {
+		t.Errorf("auto-update app = %v", cmd)
+	}
+	if _, ok := cmd["daemon"]; ok {
+		t.Error("auto-update must be a command, not a service")
+	}
+}
+
+// D3: the binary embeds the zone database (strict confinement may not see
+// the host's zoneinfo).
+func TestEmbedsTZData(t *testing.T) {
+	raw, err := os.ReadFile("main.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(raw), "\t_ \"time/tzdata\"") {
+		t.Error(`main.go does not import _ "time/tzdata"`)
+	}
+}
