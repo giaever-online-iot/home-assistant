@@ -15,6 +15,7 @@ type Docker interface {
 	Start(name string) error
 	Pull(image string) error
 	ListByLabel(label string) ([]string, error)
+	ImageExists(image string) (bool, error)
 }
 
 type Action string
@@ -37,6 +38,20 @@ type ContainerSpec struct {
 	// succeeded and before the old container is removed, while it is still
 	// running. It returns nothing; the ladder ignores what it does (D4).
 	BeforeSwap func()
+	// NoPullIfPresent skips the pull on create and recreate when Image is
+	// already local (W-18 D26): auto-update's recreate and rollback must not
+	// need the registry, nor re-pull a tag that may have moved again.
+	NoPullIfPresent bool
+}
+
+// ensureImage pulls s.Image unless NoPullIfPresent is set and it is local.
+func ensureImage(d Docker, s ContainerSpec) error {
+	if s.NoPullIfPresent {
+		if ok, err := d.ImageExists(s.Image); err == nil && ok {
+			return nil
+		}
+	}
+	return d.Pull(s.Image)
 }
 
 // Reconcile ensures the container matches s. When force is true the
@@ -50,7 +65,7 @@ func Reconcile(d Docker, s ContainerSpec, force bool) (Action, error) {
 		// Pull explicitly (visible progress + bounded retry) BEFORE `docker run`,
 		// rather than relying on run's silent implicit pull, which can wedge for
 		// many minutes with no feedback and no retry.
-		if err := d.Pull(s.Image); err != nil {
+		if err := ensureImage(d, s); err != nil {
 			return ActionNone, err
 		}
 		if err := d.Run(s.RunArgs); err != nil {
@@ -66,7 +81,7 @@ func Reconcile(d Docker, s ContainerSpec, force bool) (Action, error) {
 	if force || have != s.WantHash {
 		// Pull the (possibly new) image before tearing down the running container,
 		// so the swap is quick and the old container stays up while it downloads.
-		if err := d.Pull(s.Image); err != nil {
+		if err := ensureImage(d, s); err != nil {
 			return ActionNone, err
 		}
 		if s.BeforeSwap != nil {
