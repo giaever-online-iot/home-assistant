@@ -208,7 +208,7 @@ func preflightContainer(cli *docker.Client, cfg config.Config) error {
 
 func main() {
 	if len(os.Args) < 2 {
-		fmt.Fprintln(os.Stderr, "usage: launcher <daemon|reconcile|update|backup|rollback|check-config|cli|install|ingress|validate|prune-config>")
+		fmt.Fprintln(os.Stderr, "usage: launcher <daemon|reconcile|update|backup|rollback|check-config|cli|install|ingress|auto-update|validate|prune-config>")
 		os.Exit(2)
 	}
 	if err := run(os.Args[1]); err != nil {
@@ -225,6 +225,17 @@ func run(cmd string) error {
 	// The daemon takes the lock before it loads the config (D17).
 	if cmd == "daemon" {
 		return runDaemon()
+	}
+	// auto-update gates first and takes the lock itself (D5).
+	if cmd == "auto-update" {
+		return runAutoUpdate(os.Args[2:])
+	}
+	if lockedCommand(cmd, os.Args[2:]) {
+		l, err := takeCLILock(cmd)
+		if err != nil {
+			return err
+		}
+		defer l.Release()
 	}
 	cfg, err := loadConfig()
 	if err != nil {
