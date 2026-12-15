@@ -286,6 +286,19 @@ func TestDaemonRecoveryLeavesCheckToTheTick(t *testing.T) {
 	}
 }
 
+// D26 (M15b): a daemon reconcile during a non-idle phase recreates HA from the local image, never pulling.
+func TestDaemonRecreatesWithoutPullDuringARun(t *testing.T) {
+	f, path, cfg := daemonBox(t, inPhase(autoupdate.PhaseChecking, recRun), "candidate", `{}`)
+	f.outputs[keyHashHA] = "stale"
+	daemonStart(t, f, path, cfg)
+	if f.count(keyRemoveHA) != 1 || f.count(prefixRunHA) != 1 {
+		t.Errorf("HA not recreated once; calls:\n%s", strings.Join(f.calls, "\n"))
+	}
+	if n := f.count("pull "); n != 0 {
+		t.Errorf("the daemon pulled %d time(s) during a run; calls:\n%s", n, strings.Join(f.calls, "\n"))
+	}
+}
+
 // T12 (D17, M10, M21): the daemon takes the lock before loading the config
 // and releases it before following the logs.
 func TestDaemonLockOrder(t *testing.T) {
