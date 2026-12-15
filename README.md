@@ -21,6 +21,7 @@ Once a night, inside the window, the snap pulls `image.registry:image.channel` a
 - **A version you pinned wins:** with `image.digest` set by you, auto-update does nothing.
 - **After a rollback, Home Assistant is held** at the previous digest (`image.digest` is set). It stays held when you turn auto-update off; `sudo home-assistant.update` returns to the channel and clears the auto-update memory.
 - **A rollback that is itself unhealthy suspends auto-update.** `sudo home-assistant.update`, or turning auto-update off and on, resumes it.
+- **If status shows an unfinished rollback** (Home Assistant is not started until the rollback completes), run `sudo home-assistant.rollback` and nothing else: `update`, `reconcile`, `install` or `ingress sync` would start Home Assistant on a `/config` that may be only partly restored.
 - `sudo home-assistant.auto-update status` shows the setting, the next window, the last result, the running digest and any hold (without `sudo` it may lack the running digest). Each night leaves one `auto-update:` line in `snap logs home-assistant.auto-update-timer`.
 - `sudo home-assistant.auto-update run` checks now, ignoring the window. For testing only: `--assume-running sha256:<64 hex>` takes the update path on an up-to-date box, and `--simulate-unhealthy` makes the post-update check fail, so the rollback runs.
 - There is no notification in Home Assistant or on the phone yet.
