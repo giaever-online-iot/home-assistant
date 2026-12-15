@@ -3,6 +3,29 @@
 
 Open source home automation that puts local control and privacy first. Powered by a worldwide community of tinkerers and DIY enthusiasts.
 
+## Automatic updates
+
+Home Assistant's image is never updated by a snap refresh. Updating is opt-in:
+
+    sudo snap set home-assistant auto-update.enabled=true
+
+| Key | Default | Meaning |
+|---|---|---|
+| `auto-update.enabled` | `false` | master switch |
+| `auto-update.window` | `03:00-05:00` | local `HH:MM-HH:MM` (in `docker.timezone` when set), may wrap midnight, at least 60 minutes long |
+| `auto-update.keep` | `3` | how many `auto-update-*` snapshots to keep |
+
+Once a night, inside the window, the snap pulls `image.registry:image.channel` and compares its digest with the running one. When the tag has moved, it stops Home Assistant (up to 120 s), takes a snapshot `auto-update-<timestamp>` of `/config`, recreates Home Assistant on the new image and checks its health: `/manifest.json` must answer 200 within 15 minutes and keep answering through a 2-minute settle, the container must not restart, and the log must not show recovery mode. An unhealthy update is rolled back to that snapshot and the previous image, without the registry. The failed digest is remembered and not retried until the tag moves again. Add-on containers are never touched.
+
+- **Enabling or disabling costs one Home Assistant restart**, like any `snap set`.
+- **A version you pinned wins:** with `image.digest` set by you, auto-update does nothing.
+- **After a rollback, Home Assistant is held** at the previous digest (`image.digest` is set). It stays held when you turn auto-update off; `sudo home-assistant.update` returns to the channel and clears the auto-update memory.
+- **A rollback that is itself unhealthy suspends auto-update.** `sudo home-assistant.update`, or turning auto-update off and on, resumes it.
+- `sudo home-assistant.auto-update status` shows the setting, the next window, the last result, the running digest and any hold (without `sudo` it may lack the running digest). Each night leaves one `auto-update:` line in `snap logs home-assistant.auto-update-timer`.
+- `sudo home-assistant.auto-update run` checks now, ignoring the window. For testing only: `--assume-running sha256:<64 hex>` takes the update path on an up-to-date box, and `--simulate-unhealthy` makes the post-update check fail, so the rollback runs.
+- There is no notification in Home Assistant or on the phone yet.
+- While an update runs, `reconcile`, `update`, `backup`, `rollback`, `install` and `ingress sync` refuse with the name of the running command; try again when it has finished.
+
 ## Add-ons
 
 Run add-on containers (network-only) beside Home Assistant, with an optional sidebar panel (requires `home-assistant.install hass-ingress`):
