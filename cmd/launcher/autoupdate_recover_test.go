@@ -451,3 +451,34 @@ func TestRecoveryPinFailureKeepsThePhase(t *testing.T) {
 		t.Errorf("daemon: phase %q, want unpinned", st.Phase)
 	}
 }
+
+// W-18 review 4a (controller ruling Q1 D): the held-back daemon keeps
+// waiting while the state file cannot be read; only a readable phase other
+// than rolling-back ends the wait. An unreadable state read as idle would
+// restart the daemon into a reconcile that creates HA.
+func TestWaitForRollbackWaitsOnAnUnreadableState(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "state.json")
+	polls := 0
+	err := waitForRollback(path, func() {
+		polls++
+		switch polls {
+		case 1, 3:
+			if err := os.WriteFile(path, []byte("{\"phase\": \"rolling-b"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		case 2:
+			if err := autoupdate.Save(path, inPhase(autoupdate.PhaseRollingBack, recRun)); err != nil {
+				t.Fatal(err)
+			}
+		case 4:
+			if err := autoupdate.Save(path, autoupdate.State{}); err != nil {
+				t.Fatal(err)
+			}
+		case 10:
+			t.Fatal("still waiting after a readable idle state")
+		}
+	})
+	if err != nil || polls != 4 {
+		t.Errorf("returned %v after %d polls, want nil after 4 (corrupt, rolling-back, corrupt, idle)", err, polls)
+	}
+}

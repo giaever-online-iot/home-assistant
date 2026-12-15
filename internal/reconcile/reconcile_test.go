@@ -18,6 +18,7 @@ type fakeDocker struct {
 	pullErr      error
 	order        []string        // "pull", "remove", "run" and the test's "hook", in call order
 	images       map[string]bool // ImageExists answers (D26)
+	imageErr     error           // ImageExists fails (default nil)
 	inspected    bool            // ImageExists was asked
 }
 
@@ -56,7 +57,7 @@ func (f *fakeDocker) ListByLabel(string) ([]string, error) { return f.labeled, n
 
 func (f *fakeDocker) ImageExists(image string) (bool, error) {
 	f.inspected = true
-	return f.images[image], nil
+	return f.images[image], f.imageErr
 }
 
 func spec() ContainerSpec {
@@ -198,6 +199,9 @@ func TestNoPullIfPresent(t *testing.T) {
 		{"recreate, image present", &fakeDocker{exists: true, hash: "stale", images: map[string]bool{"img:tag": true}}, false, ActionRecreated},
 		{"create, image absent", &fakeDocker{exists: false}, true, ActionCreated},
 		{"recreate, image absent", &fakeDocker{exists: true, hash: "stale"}, true, ActionRecreated},
+		// W-18 review 4b: cannot tell is not present; it pulls.
+		{"create, image inspect fails", &fakeDocker{exists: false, imageErr: errors.New("Cannot connect to the Docker daemon")}, true, ActionCreated},
+		{"recreate, image inspect fails", &fakeDocker{exists: true, hash: "stale", imageErr: errors.New("Cannot connect to the Docker daemon")}, true, ActionRecreated},
 	}
 	for _, tc := range cases {
 		s := spec()
