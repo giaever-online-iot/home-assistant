@@ -451,3 +451,31 @@ func TestApplyIngressMarkerWriteFailsOneLine(t *testing.T) {
 		noTokenInDocker(t, tc.name, f)
 	}
 }
+
+// D8 row 3: a stored token that cannot be read restarts with that reason,
+// sends no request and writes no marker.
+func TestApplyIngressUnreadableTokenRestarts(t *testing.T) {
+	ha := &fakeHAClient{state: "RUNNING", stateOut: haOK, callOut: haOK}
+	dir := useFakeHA(t, ha, false)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "token"), []byte("not a jwt"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	f := changedFake("1.4.0")
+	var buf bytes.Buffer
+	res, err := applyIngress(docker.NewWithRunner(f), zwaveCfg, false, haNone, &buf)
+	if err != nil || res != ingressRestarted {
+		t.Fatalf("%v, %v; want a restart", res, err)
+	}
+	if n := f.count(keyRestart); n != 1 || !strings.Contains(buf.String(), "the HA API token could not be read") {
+		t.Errorf("restarts %d, output %q; want one restart with the unreadable-token reason", n, buf.String())
+	}
+	if ha.states+ha.calls != 0 {
+		t.Errorf("%d request(s), want none", ha.states+ha.calls)
+	}
+	if _, ok := haapi.Marker(dir); ok {
+		t.Error("a marker was written")
+	}
+}

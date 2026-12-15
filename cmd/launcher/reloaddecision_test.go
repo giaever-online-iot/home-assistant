@@ -27,6 +27,7 @@ func TestReloadDecision(t *testing.T) {
 		{"HA started", with(func(in *reloadInputs) { in.HA.Action = reconcile.ActionStarted }), false, "it was just started; a reload could race its own setup"},
 		{"HA reconcile errored", with(func(in *reloadInputs) { in.HA.Err = errors.New("boom") }), false, "it was just started; a reload could race its own setup"},
 		{"no token", with(func(in *reloadInputs) { in.TokenErr = haapi.ErrNotSet }), false, `no HA API token: see "Panel changes without a restart" in the README`},
+		{"token unreadable", with(func(in *reloadInputs) { in.TokenErr = errors.New("x") }), false, "the HA API token could not be read: x"},
 		{"rejected marker", with(func(in *reloadInputs) {
 			in.Marked, in.Marker = true, haapi.MarkerInfo{Kind: haapi.MarkRejected, Status: 401, At: at}
 		}), false, "the HA API token was rejected on 2026-12-15 10:30; store a new one with: sudo home-assistant.api-token set"},
