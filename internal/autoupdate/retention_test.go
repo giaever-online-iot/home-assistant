@@ -59,3 +59,13 @@ func TestImagesToRemove(t *testing.T) {
 		t.Errorf("ImagesToRemove(no keeps) = %q", got)
 	}
 }
+
+// Task review (D18): within a pair the .tar.gz is deleted before the
+// .image, whatever order ls lists them in.
+func TestSnapshotsToPruneTarFirst(t *testing.T) {
+	got := SnapshotsToPrune("auto-update-20261201-030000.image\nauto-update-20261201-030000.tar.gz", 0)
+	want := []string{"auto-update-20261201-030000.tar.gz", "auto-update-20261201-030000.image"}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("SnapshotsToPrune = %q, want %q", got, want)
+	}
+}

@@ -48,6 +48,13 @@ func TestOccurrence(t *testing.T) {
 		{"01:00-04:00", "2026-03-29 03:30", true, "2026-03-29 01:00"},
 		// DST ends 2026-10-25 03:00 CEST → 02:00 CET; 02:30 is inside.
 		{"01:00-04:00", "2026-10-25 02:30", true, "2026-10-25 01:00"},
+		// The end is wall-clock 04:00 on both DST nights, not start+3h: a
+		// duration-based end would close at 05:00 CEST in March (an hour
+		// late) and at 03:00 CET in October (an hour early).
+		{"01:00-04:00", "2026-03-29 03:59", true, "2026-03-29 01:00"},
+		{"01:00-04:00", "2026-03-29 04:00", false, ""},
+		{"01:00-04:00", "2026-10-25 03:59", true, "2026-10-25 01:00"},
+		{"01:00-04:00", "2026-10-25 04:00", false, ""},
 	}
 	for _, tc := range cases {
 		start, in := Occurrence(mustWindow(t, tc.window), at(tc.now), oslo)

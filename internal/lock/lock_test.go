@@ -2,6 +2,7 @@ package lock
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -109,5 +110,25 @@ func TestEmptyPathLocksNothing(t *testing.T) {
 	}
 	if err := l.Release(); err != nil {
 		t.Error(err)
+	}
+}
+
+// Task review (D17): a holder that died without Release leaves its line;
+// the next, shorter holder line replaces it whole, with no stale tail.
+func TestShorterHolderLineLeavesNoTail(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "launcher.lock")
+	l, _, err := TryAcquire(path, "auto-update tick with a long command name", t0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	l.f.Close() // killed: the kernel drops the flock, nobody truncates
+	l2, _, err := TryAcquire(path, "update", t0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l2.Release()
+	raw, _ := os.ReadFile(path)
+	if want := fmt.Sprintf("update %d %s\n", os.Getpid(), t0.Format(time.RFC3339)); string(raw) != want {
+		t.Errorf("lock file = %q, want %q", raw, want)
 	}
 }

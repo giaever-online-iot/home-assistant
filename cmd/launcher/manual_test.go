@@ -105,8 +105,10 @@ func TestManualCommandsEndAnUnfinishedRun(t *testing.T) {
 		if !got.Idle() || got.Run != nil {
 			t.Errorf("%s: phase %q, run %+v; want idle with no run", tc.name, got.Phase, got.Run)
 		}
-		if tc.name == "update" && indexOfCall(f.calls, partials) < 0 {
-			t.Errorf("%s: the run's partial snapshot files were not removed", tc.name)
+		// Both remove the partials under the ref the run was taken with
+		// (the loaded config's), not the rollback's new pin.
+		if indexOfCall(f.calls, partials) < 0 {
+			t.Errorf("%s: the run's partial snapshot files were not removed; calls:\n%s", tc.name, strings.Join(f.calls, "\n"))
 		}
 		// The daemon's next start finds nothing to recover.
 		before := len(f.calls)
@@ -149,7 +151,7 @@ func TestFailedManualUpdateKeepsTheRun(t *testing.T) {
 		if got.Phase != autoupdate.PhaseRollbackChecking || got.Run == nil || got.Run.Snapshot != snapName {
 			t.Errorf("%s: phase %q, run %+v; want the run kept", tc.name, got.Phase, got.Run)
 		}
-		if got.AutoPin != "" || got.Bad != nil && tc.name == "update" || got.Suspended {
+		if got.AutoPin != "" || (got.Bad != nil && tc.name == "update") || got.Suspended {
 			t.Errorf("%s: state %+v, want autoPin, bad (update) and suspended cleared", tc.name, got)
 		}
 		if indexOfCall(f.calls, partials) >= 0 {

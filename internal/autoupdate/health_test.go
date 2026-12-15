@@ -25,6 +25,7 @@ func (c *fakeClock) Sleep(d time.Duration) { c.now = c.now.Add(d) }
 type fakeInspector struct {
 	clk        *fakeClock
 	running    bool
+	restarting bool
 	restartAt  time.Time // StartedAt moves here (a crash under unless-stopped)
 	log        string
 	logsSince  []time.Time
@@ -32,7 +33,7 @@ type fakeInspector struct {
 }
 
 func (f *fakeInspector) ContainerState(string) (docker.ContainerState, error) {
-	s := docker.ContainerState{Running: f.running, StartedAt: started}
+	s := docker.ContainerState{Running: f.running, Restarting: f.restarting, StartedAt: started}
 	if !f.restartAt.IsZero() && !f.clk.now.Before(f.restartAt) {
 		s.StartedAt = f.restartAt
 	}
@@ -203,5 +204,44 @@ func TestCheckHealthReadsStderrThroughRealRunner(t *testing.T) {
 	r := CheckHealth(ins, okAfter(clk, 0), clk, "homeassistant", DefaultLimits)
 	if r.Healthy || !strings.Contains(r.Reason, "recovery mode") {
 		t.Errorf("CheckHealth = %+v, want unhealthy for recovery mode", r)
+	}
+}
+
+// Task review (D10): a plain 503 with https failing is never healthy; the
+// check gives up at the 15-minute bound.
+func TestCheckHealthPlain503(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusServiceUnavailable) }))
+	defer srv.Close()
+	clk := &fakeClock{now: started}
+	lim := DefaultLimits
+	lim.HostPort = strings.TrimPrefix(srv.URL, "http://")
+	r := CheckHealth(&fakeInspector{clk: clk, running: true, log: haLine}, HTTPProbe, clk, "homeassistant", lim)
+	if r.Healthy || !strings.Contains(r.Reason, "no 200 from /manifest.json within 15m0s") || clk.now.After(started.Add(15*time.Minute+lim.Poll)) {
+		t.Errorf("CheckHealth(503) = %+v at %v after start; want unhealthy at the 15m bound", r, clk.now.Sub(started))
+	}
+}
+
+// Task review (D10): a restarting container is unhealthy at once.
+func TestCheckHealthRestarting(t *testing.T) {
+	clk := &fakeClock{now: started}
+	r := CheckHealth(&fakeInspector{clk: clk, running: true, restarting: true, log: haLine}, okAfter(clk, 0), clk, "homeassistant", DefaultLimits)
+	if r.Healthy || !strings.Contains(r.Reason, "restarting=true") || !clk.now.Equal(started) {
+		t.Errorf("CheckHealth(restarting) = %+v at %v after start; want unhealthy at once", r, clk.now.Sub(started))
+	}
+}
+
+// Task review (D10): a first 200 is not enough; the probe after the settle
+// must answer 200 too.
+func TestCheckHealthSecondProbeFails(t *testing.T) {
+	clk := &fakeClock{now: started}
+	probe := func(string) (int, error) {
+		if clk.now.Before(started.Add(DefaultLimits.Settle)) {
+			return 200, nil
+		}
+		return 503, nil
+	}
+	r := CheckHealth(&fakeInspector{clk: clk, running: true, log: haLine}, probe, clk, "homeassistant", DefaultLimits)
+	if r.Healthy || !strings.Contains(r.Reason, "stopped answering 200 after the settle") {
+		t.Errorf("CheckHealth = %+v, want unhealthy after the settle", r)
 	}
 }

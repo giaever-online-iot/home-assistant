@@ -21,6 +21,9 @@ func TestRecoveryStep(t *testing.T) {
 		{PhaseUnpinned, "sha256:new", rec, StepCheckUpdate},
 		{PhaseRecreating, "sha256:new", rec, StepCheckUpdate},
 		{PhaseChecking, "sha256:new", rec, StepCheckUpdate},
+		// G3: checking with the old container (something else recreated
+		// HA) re-pins and goes idle; it never rolls back a healthy old HA.
+		{PhaseChecking, "sha256:old", rec, StepRepinIdle},
 		{PhaseRecreating, absent, rec, StepRollback},
 		{PhaseChecking, absent, rec, StepRollback},
 		{PhaseChecking, "sha256:other", rec, StepRollback},

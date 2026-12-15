@@ -522,3 +522,27 @@ func TestCleanupSkipsWithoutTheRunningDigest(t *testing.T) {
 		}
 	}
 }
+
+// Task review (D13): each journaled phase is on disk when its step runs:
+// stopped at the stop, recreating at HA's run.
+func TestPhasesAreOnDiskAtTheirSteps(t *testing.T) {
+	f := auBox("sha256:new")
+	u, _ := newTestUpdater(t, f, `{}`, autoupdate.State{}, allHealthy)
+	seen := map[string]autoupdate.Phase{}
+	swap := f.hook
+	f.hook = func(f *fakeRunner, call string) {
+		for name, prefix := range map[string]string{"stop": keyStopHA, "run": prefixRunHA} {
+			if _, done := seen[name]; !done && strings.HasPrefix(call, prefix) {
+				st, _ := autoupdate.Load(u.statePath)
+				seen[name] = st.Phase
+			}
+		}
+		swap(f, call)
+	}
+	if got := u.check(); got.result != autoupdate.ResultUpdated {
+		t.Fatalf("result %v %q", got.result, got.message)
+	}
+	if seen["stop"] != autoupdate.PhaseStopped || seen["run"] != autoupdate.PhaseRecreating {
+		t.Errorf("on disk at the stop %q, at HA's run %q; want stopped, recreating", seen["stop"], seen["run"])
+	}
+}
