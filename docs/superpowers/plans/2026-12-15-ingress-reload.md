@@ -26,24 +26,36 @@
 - **G1. M1 cannot be caught by a proxy in the environment.** Go's `http.ProxyFromEnvironment` never proxies `localhost` or a loopback IP (`net/http/httpproxy`, `useProxy`: `if host == "localhost" … if ip.IsLoopback() { return false }`). The client only ever calls 127.0.0.1, so the T2 recording-proxy test passes with or without M1. **Plan choice:** keep the recording-proxy case (it pins the behaviour) and add a structural assertion in the same test, `Transport.Proxy == nil`, which is what goes red under M1.
 - **G2. T2's TLS fixture cannot be `httptest.NewTLSServer`.** Go's own TLS server answers a plain-HTTP request with `400 Bad Request` (`net/http/server.go`, "Client sent an HTTP request to an HTTPS server."), which D6 must classify as `answered 400` and never try https. HA's aiohttp closes the connection instead. **Plan choice:** the fixture `newTLSHA` hides `*tls.Conn` from `net/http`'s server (`opaqueConn`), so a plain request just fails the handshake and the connection closes, as with aiohttp; a second fixture writes TLS alert bytes for the "malformed HTTP response" branch. Both lead to the https attempt.
 - **G3. `check` writes the marker too.** D9 says "a 401 or a 403 writes a marker" without naming the path; D2a lists `check`'s answers. **Plan choice:** `check` writes `rejected` on 401 and `banned` on 403, like the automatic paths. `check` prints `valid (…)` to stdout and exits 0; every other answer is returned as the error (`error: rejected (401)` on stderr, exit 1), so scripts can test it.
-- **G4. Discovery writes no marker.** Discovery is unauthenticated (D6), so a 401 there is not a token rejection. Any non-200 answer to `/manifest.json`, a 403 included, is `answered <code>` and restarts with `Home Assistant answered <code>`. Only `State` and the service call write markers (D8 rows 6 and 7).
+- **G4. Discovery: a 403 is a ban, any other non-200 is not a token answer** (revised after the plan review). HA's ban middleware answers 403 to every request from a banned address before auth (`ban.py:84-88`), so the unauthenticated `GET /manifest.json` already sees the ban. Discovery maps 403 to `OutcomeBanned`; the change restarts with row 7's ban line (`HA has banned this address (403); remove it from /config/ip_bans.yaml and restart HA`), the `banned` marker is written, and `check` answers `banned (403: this address is in /config/ip_bans.yaml)`. A 401 or any other non-200 at discovery is `answered <code>` and writes no marker: discovery sends no token, so it cannot be a token rejection. This stays within D9 ("a 401 or a 403 writes a marker").
 - **G5. Texts the spec leaves to the builder** ("Left to the builder"): an unreadable token file restarts with `the HA API token could not be read: <err>` (row 3's other branch); a marker that cannot be parsed counts as `rejected` at `an unknown date` (fail safe: never send again); a marker that cannot be written is appended to the one reason line (`; the marker could not be written: <err>`); `status` prints `marker: rejected (401) on <date>: …` or `marker: banned (403) on <date>: …`; `set` and `unset` print one confirmation line each; the model B port warning is `ha-api.port=<p> is ignored under docker.network="ha-addons": the snap publishes Home Assistant on 8123 and calls it there`; the port error never quotes the value (`ha-api.port must be a port number from 1 to 65535`), which also keeps a token mistakenly put in `ha-api.port` out of the error. Dates are local `2006-01-02 15:04`.
 - **G6. Row 5 prints `version unknown` for a version that does not parse**, not the raw text, which comes from a file in `/config`. A parseable version below 1.4.0 is printed as written (`hass_ingress 1.3.2 has no verified reload; 1.4.0 or later does`). The floor is its own constant `reloadFloor`, not the pin, and the pin checklist gets the spec's line (Task 8).
 - **G7. `State` parses `/api/config` within D6's 64 KiB read limit.** A larger answer, or one without `state`, gives `Home Assistant's /api/config has no state` and a restart. That is the safe side; lav918's answer is a few KiB.
 - **G8. Removing the last panel reloads too** (Review Focus 5). `Render` writes `{}`, and a reload applies an empty panel map. If hass_ingress answered non-2xx to that, the D8 restart follows. Pinned in Task 5; not exercised on the device.
 - **G9. S13 can be defeated by the W-10 stop race, which is not W-15's.** A `snap set` restarts the daemon, and the old daemon's SIGTERM handler runs `docker stop homeassistant` (`main.go` `runDaemon`). W-13 D4a recorded that the stop usually loses the race. When it wins, the new daemon finds HA stopped, the journal says `reconcile homeassistant: started`, and D8 row 2 restarts HA. That is correct by the spec (D8c), but S13's "StartedAt unchanged" cannot hold. Task 10 tells the two cases apart (`reconcile homeassistant: none` versus `started`, and `State.FinishedAt`) and repeats the change once before failing the step.
 - **G10. S13 and S15 need the agent's own HA access (the HA-LAV918 MCP server).** On 2026-12-15 that server fails to connect: `getaddrinfo ENOTFOUND lav918.kgv14.dev`. The public name is `lav918-1.kgv14.dev`. Its URL must be fixed before Task 10. The ingress route check in Task 10 (`/api/ingress/w15test/` 302 or 404, from inside the container, without any token) is a second, token-free proof of the reload.
-- **G11. A reconcile result list without HA** counts as an HA error, so the change restarts. It cannot happen today (HA is always the first spec).
-- **G12. `api-token` is dispatched before `loadConfig`**, so `set`, `unset` and `status` work even when the snap config does not parse; only `check` loads it, for the port.
+- **G11. A reconcile result list without HA** counts as an HA error, so the change restarts. It cannot happen today (HA is always the first spec). Pinned by `TestHAReconcileOfMissingHA` (M36).
+- **G12. `api-token` is dispatched before `loadConfig`**, so `set`, `unset` and `status` work even when the snap config does not parse; only `check` loads it, for the port. Pinned by `TestRunAPITokenIsDockerFree`, whose fake `snapctl` prints config that does not parse (M38).
 - **G13. `TestRunAPITokenIsDockerFree`'s red before Task 6 is a build failure.** If the dispatch is later moved after `requireDocker`, the test binary exits 1 from `requireDocker`'s `os.Exit` and prints the docker guidance: still red, but the whole package run stops there.
 
-**Pre-check (done while writing this plan, 2026-12-15):** every code block below was applied in task order to a throwaway worktree of e0bc408 (`.worktrees/w15-replay`, removed afterwards). Each task's test failed as its "see it fail" step shows (the outputs are quoted from that run), then passed after the implementation step. After Task 8, `gofmt -l .` was empty and `go vet ./...`, `go build ./...` and `go test -count=1 ./...` were clean. Each mutation in Task 9's table turned its named tests red and reverted clean. This pre-check is no substitute for Task 9.
+**Pre-check (done while writing this plan, 2026-12-15, and again after the plan review):** every code block below was applied in task order to a throwaway worktree of e0bc408 (`.worktrees/w15-replay`, removed afterwards). Each task's test failed as its "see it fail" step shows (the outputs are quoted from that run), then passed after the implementation step. After Task 8, `gofmt -l .` was empty and `go vet ./...`, `go build ./...` and `go test -count=1 ./...` were clean. Each of the 46 mutations in Task 9's script turned its named tests red, without a build error, and reverted clean. This pre-check is no substitute for Task 9.
+
+## Plan review round 1 (684fc25 → this revision)
+
+| # | Finding | Task | Change |
+|---|---|---|---|
+| 1 | A ban answers 403 to the unauthenticated discovery too, so the `banned` marker, row 7's ban line and `check`'s `banned (403: …)` were unreachable | 3, 5, 6 | `probe` maps 403 to `OutcomeBanned` (G4 rewritten); new `TestDiscoverBanned` (T2), `TestApplyIngressBannedAtDiscovery` (T4, production client), `TestAPITokenCheckBannedAtDiscovery` (T7, production client); mutations M31a, M31b |
+| 2 | No test scanned docker argument lists or stdin for the token | 5 | helper `noTokenInDocker` over `fakeRunner.calls` and `fakeRunner.stdin`, called in `TestApplyIngressReloads`, every row of `TestApplyIngressFallsBackToRestart`, `TestApplyIngressIncludeOnlyReloads`, `TestApplyIngressRealClient`, `TestApplyIngressLastPanelRemovedReloads`; mutations M32, M33 |
+| 3 | Nothing pinned the 5/5/30 s defaults | 3 | `Options.effective()` is the one place the defaults live, used by `probe`, `State` and `CallService`; new `TestDefaultTimeouts`; mutations M34, M35, M35s |
+| 4 | `status` could print the token's length | 6 | `TestAPITokenStatusHidesToken` matches the whole output with an anchored regexp; mutation M37 |
+| 5 | Task 8 expected ≥ 10 `api-token` lines; the README has 8 | 8 | the expectation is 8 |
+| 6 | `noToken` was missing in five T2 tests | 3 | added to `TestClientRequests` (State and CallService), `TestClientNoRedirect`, `TestClientNoProxy`, `TestDiscoverTLS`, `TestDiscoverMalformedTriesHTTPS` |
+| 7 | G11 and G12 had no test that fails when they break | 5, 6 | `TestHAReconcileOfMissingHA` (M36); `TestRunAPITokenIsDockerFree` now runs with a `snapctl` whose config does not parse (M38) |
 
 ## Review Focus
 
 1. **A token pasted with surrounding whitespace or a CRLF line end** (`set < token.txt` from a Windows editor). It must be trimmed, not rejected and not stored with the `\r`. Pinned by the trimmed row of `TestReadTokenBounded` and `TestLoadToken` (Task 2).
 2. **The token given as an argument** (`sudo home-assistant.api-token set eyJ…`). It must be refused with the usage line, which never echoes the argument. Pinned by `TestAPITokenStatusHidesToken` and M29 (Task 6).
-3. **HA that accepts the connection and never answers**, during a daemon start. The launcher must give up after the D6 timeouts and restart, not hang the daemon. Pinned by the silent-listener case of `TestDiscoverNoHTTPS` and the slow-HA case of `TestClientUnreachable` (Task 3), and the `timeout` row of `TestApplyIngressFallsBackToRestart` (Task 5).
+3. **HA that accepts the connection and never answers**, during a daemon start. The launcher must give up after the D6 timeouts and restart, not hang the daemon. Pinned by the silent-listener case of `TestDiscoverNoHTTPS`, the slow-HA case of `TestClientUnreachable` and the production defaults in `TestDefaultTimeouts` (Task 3), and the `timeout` row of `TestApplyIngressFallsBackToRestart` (Task 5).
 4. **A token put into the wrong key** (`snap set … ha-api.port=<token>`). The error must not quote it. Pinned by `TestValidateHAAPIPort`, whose messages are constant (Task 1).
 5. **The last panel removed.** The change must still go through D8 (reload of `{}`), not silently do nothing. Pinned by `TestApplyIngressLastPanelRemovedReloads` (Task 5).
 
@@ -61,14 +73,14 @@
 | D3 | generic `internal/haapi` (store, marker, client) | 2, 3 |
 | D4 | only 127.0.0.1; `ha-api.port` under model A, 8123 under model B, warning | 1 (`HAPort`, warning), 3 (fixed host) |
 | D5 | `network` plug on daemon, reconcile, update, rollback, ingress and `api-token`; `api-token` docker-free | 6 (dispatch), 7 (plugs) |
-| D6 | unauthenticated discovery, https only on not-HTTP, 5/5/30 s, no proxy, no redirect, loopback TLS unverified, 64 KiB | 3 |
+| D6 | unauthenticated discovery (a 403 there is a ban, G4), https only on not-HTTP, 5/5/30 s, no proxy, no redirect, loopback TLS unverified, 64 KiB | 3 |
 | D7 | `ha-api.port` option, `ha-api` namespace read | 1 |
 | D8 | rows 1–7 and their reasons | 4 (pure rows), 5 (wiring) |
 | D8-result | three-state result; "panels unchanged" only for `ingressNone` | 5 |
 | D8a | include-only change routed through `reloadOrRestart` | 5 |
 | D8b | UI/agent mode: no special case; `warnIngressMode` unchanged | 5 (no code: nothing branches on the mode) |
 | D8c | row 2 (just started, or HA error) and row 6 (RUNNING) | 4 (rows), 5 (HA result from `reconcileSet`) |
-| D9 | marker on 401/403 (State and call); no automatic send while marked; set/unset clear; check clears banned only | 2 (marker), 5 (write, stop), 6 (check) |
+| D9 | marker on 401/403 (State and call; a 403 at discovery too, G4); no automatic send while marked; set/unset clear; check clears banned only | 2 (marker), 3 (discovery 403), 5 (write, stop), 6 (check) |
 | D10 | fallback restart unchanged; reconcile callers warn | 5 |
 | D11 | README section; `README.md:25` corrected | 8 |
 | D12 | no notification wired | none (scope); nothing in this plan calls `persistent_notification` |
@@ -78,14 +90,14 @@
 | Spec test | Task | Test(s) |
 |---|---|---|
 | T1 | 2 | `TestSaveTokenModes`, `TestSaveTokenAtomic`, `TestLoadToken`, `TestValidToken`, `TestReadTokenBounded`, `TestRemoveToken`, `TestSaveTokenClearsMarker`, `TestMarker` |
-| T2 | 3 | `TestClientRequests`, `TestClientOutcomes`, `TestClientUnreachable`, `TestClientNoRedirect`, `TestClientNoProxy`, `TestDiscoverTLS`, `TestDiscoverMalformedTriesHTTPS`, `TestDiscoverNoHTTPS`; the sentinel scan is `noToken`, called on every outcome |
+| T2 | 3 | `TestClientRequests`, `TestClientOutcomes`, `TestClientUnreachable`, `TestClientNoRedirect`, `TestClientNoProxy`, `TestDiscoverTLS`, `TestDiscoverMalformedTriesHTTPS`, `TestDiscoverNoHTTPS`, `TestDiscoverBanned`, `TestDefaultTimeouts`; the sentinel scan is `noToken`, called on every outcome of every test |
 | T3 | 4 | `TestReloadDecision`, `TestReadyReason`, `TestOutcomeReason` |
-| T4 | 5 | `TestApplyIngressReloads`, `TestApplyIngressNothingChanged`, `TestApplyIngressFallsBackToRestart`, `TestApplyIngressMarkerStopsRequests`, `TestApplyIngressIncludeOnlyReloads`, `TestReconcileSetCreatedHAIsNotReloaded`, `TestPreSwapIngressNeverReloads`, `TestApplyIngressRealClient`, `TestReconcileSetIngressErrorIsWarning`, `TestApplyIngressLastPanelRemovedReloads` |
+| T4 | 5 | `TestApplyIngressReloads`, `TestApplyIngressNothingChanged`, `TestApplyIngressFallsBackToRestart`, `TestApplyIngressMarkerStopsRequests`, `TestApplyIngressIncludeOnlyReloads`, `TestReconcileSetCreatedHAIsNotReloaded`, `TestPreSwapIngressNeverReloads`, `TestApplyIngressRealClient`, `TestReconcileSetIngressErrorIsWarning`, `TestApplyIngressLastPanelRemovedReloads`, `TestApplyIngressBannedAtDiscovery`, `TestHAReconcileOfMissingHA`; `noTokenInDocker` scans every docker call and stdin |
 | T5 | 1 | `TestHAPort`, `TestValidateHAAPIPort`, `TestValidateHAAPIPortModelB`, `TestValidateRejectsHAAPIToken`, `TestSnapConfigJSONReadsHAAPI` |
 | T6 | 7 | `TestAppPlugs` |
-| T7 | 6 | `TestAPITokenSetUnset`, `TestAPITokenSetFromTerminal`, `TestAPITokenStatusHidesToken`, `TestAPITokenNeedsRoot`, `TestAPITokenCheck`, `TestRunAPITokenIsDockerFree` |
+| T7 | 6 | `TestAPITokenSetUnset`, `TestAPITokenSetFromTerminal`, `TestAPITokenStatusHidesToken`, `TestAPITokenNeedsRoot`, `TestAPITokenCheck`, `TestAPITokenCheckBannedAtDiscovery`, `TestRunAPITokenIsDockerFree` |
 
-**Spec mutations → tests** (the exact mutations are in Task 9's table; M23–M30 are the plan's additions).
+**Spec mutations → tests** (the exact mutations are in Task 9's script; M23–M38 are the plan's additions, M31–M38 from the plan review).
 
 | M | Test(s) that must go red | Task |
 |---|---|---|
@@ -119,11 +131,18 @@
 | M28 | `TestReconcileSetIngressErrorIsWarning` (an ingress error fails the reconcile) | 5 |
 | M29 | `TestAPITokenStatusHidesToken` (the usage error quotes the argument) | 6 |
 | M30 | `TestApplyIngressFallsBackToRestart` (a reason line carries the token) | 5 |
+| M31 | `TestDiscoverBanned` (M31a), `TestApplyIngressBannedAtDiscovery`, `TestAPITokenCheckBannedAtDiscovery` (M31b) (discovery's 403 is not a ban) | 3, 5, 6 |
+| M32 | `TestApplyIngressFallsBackToRestart` (the token goes into a `docker exec` argument list on the not-ready path) | 5 |
+| M33 | `TestApplyIngressReloads`, `TestApplyIngressRealClient`, `TestApplyIngressIncludeOnlyReloads`, `TestApplyIngressLastPanelRemovedReloads` (the token is written into the container before the `Reloaded` line) | 5 |
+| M34, M35, M35s | `TestDefaultTimeouts` (the discovery, call and State defaults become hours) | 3 |
+| M36 | `TestHAReconcileOfMissingHA` (a missing HA result is not an error) | 5 |
+| M37 | `TestAPITokenStatusHidesToken` (status prints the token's length) | 6 |
+| M38 | `TestRunAPITokenIsDockerFree` (the dispatch moves after `loadConfig`) | 6 |
 
 **The mutations that matter most** (the brief's four groups; Task 9 runs them all):
-- *The token never in logs, errors or argv:* M3, M12, M13, M29, M30, M11, plus the sentinel scans in T2 and the token check in every T4 row.
-- *The marker on 401/403, the readiness request included:* M4, M14b, M21, M5, M20.
-- *The reload-versus-restart table and the boot-race guards:* M6, M7, M8b, M9, M17, M18, M22, M23, M27.
+- *The token never in logs, errors or argv:* M3, M12, M13, M29, M30, M11, M32, M33, M37, plus the sentinel scans in T2 and the output and docker scans in every T4 row.
+- *The marker on 401/403, the readiness request included:* M4, M14b, M21, M5, M20, M31 (the 403 at discovery).
+- *The reload-versus-restart table and the boot-race guards:* M6, M7, M8b, M9, M17, M18, M22, M23, M27, M36, and M34/M35 (a hung HA cannot hold the daemon past 45 s).
 - *The fallback restart unchanged for reconcile callers:* M28, M23, and the existing `TestReconcileSetCreateFallsBackToRestart` and `TestIngressSyncCompareFirst`, which pass unchanged (they run with no token stored).
 
 **Existing tests that change on purpose:** only the `applyIngress` call in `TestApplyIngressAutoSyncChecksMode` (Task 5), which gains the `haReconcile` argument. `TestIngressSyncCompareFirst`, `TestReconcileSetCreateFallsBackToRestart` and `TestReconcileSetWritesIngressBeforeSwap` pass unchanged: with no token, every restart line still starts with `Wrote 1 ingress panel(s); restarting Home Assistant` or `Added the ingress include; restarting Home Assistant`, the substrings they check.
@@ -298,7 +317,7 @@ FAIL	github.com/giaever-online-iot/home-assistant/internal/config [build failed]
     snapconfig_test.go:26: snapConfigJSON = {}
     snapconfig_test.go:30: snapctl calls "get -d image\nget -d docker\nget -d ingress\nget -d addons\n" lack get -d ha-api
 FAIL
-FAIL	github.com/giaever-online-iot/home-assistant/cmd/launcher	0.009s
+FAIL	github.com/giaever-online-iot/home-assistant/cmd/launcher	0.008s
 FAIL
 # github.com/giaever-online-iot/home-assistant/internal/config [github.com/giaever-online-iot/home-assistant/internal/config.test]
 internal/config/haapi_test.go:25:15: c.HAPort undefined (type Config has no field or method HAPort)
@@ -962,7 +981,7 @@ git commit -m "feat(haapi): root-only token store and rejection marker (W-15 D2,
 - Create: `internal/haapi/client.go`, `internal/haapi/client_test.go`
 
 **Interfaces:**
-- Produces (package `haapi`): `OutcomeKind` with `OutcomeOK` (2xx), `OutcomeBadRequest` (400), `OutcomeUnauthorized` (401), `OutcomeBanned` (403), `OutcomeStopping` (503), `OutcomeUnreachable` (no HTTP answer), `OutcomeOther`; `Outcome{Kind, Status int, Detail string}` with `OK() bool` and `String() string` (`rejected (401)`, `banned (403)`, `Home Assistant is stopping`, `Home Assistant API not reachable (<detail>)`, `Home Assistant answered <code>`); `Options{DiscoverTimeout, StateTimeout, CallTimeout}` (zero = 5 s, 5 s, 30 s); `NewClient(port int, token string, opts Options) *Client`; `(*Client).Discover(ctx) Outcome`; `(*Client).State(ctx) (string, Outcome)`; `(*Client).CallService(ctx, domain, service string, data any) Outcome`. `State` and `CallService` discover first if needed.
+- Produces (package `haapi`): `OutcomeKind` with `OutcomeOK` (2xx), `OutcomeBadRequest` (400), `OutcomeUnauthorized` (401), `OutcomeBanned` (403), `OutcomeStopping` (503), `OutcomeUnreachable` (no HTTP answer), `OutcomeOther`; `Outcome{Kind, Status int, Detail string}` with `OK() bool` and `String() string` (`rejected (401)`, `banned (403)`, `Home Assistant is stopping`, `Home Assistant API not reachable (<detail>)`, `Home Assistant answered <code>`); `Options{DiscoverTimeout, StateTimeout, CallTimeout}` (zero = 5 s, 5 s, 30 s, through the unexported `Options.effective()`, the one place the defaults live); `NewClient(port int, token string, opts Options) *Client`; `(*Client).Discover(ctx) Outcome` (a 403 to `/manifest.json` is `OutcomeBanned`, G4; any other non-200 is `OutcomeOther`); `(*Client).State(ctx) (string, Outcome)`; `(*Client).CallService(ctx, domain, service string, data any) Outcome`. `State` and `CallService` discover first if needed.
 - The unexported `attempts []string` records the schemes discovery tried, for the tests.
 
 - [ ] **Step 1: Write the failing tests.** Create `internal/haapi/client_test.go`. The fixtures are G2's `newTLSHA` (TLS that closes on plain HTTP, like aiohttp) and a raw listener that writes TLS alert bytes:
@@ -1077,9 +1096,12 @@ func TestClientRequests(t *testing.T) {
 	if !o.OK() || state != "RUNNING" {
 		t.Fatalf("State = %q, %v", state, o)
 	}
-	if o := c.CallService(context.Background(), "ingress", "reload", nil); !o.OK() {
+	noToken(t, "State", o)
+	o = c.CallService(context.Background(), "ingress", "reload", nil)
+	if !o.OK() {
 		t.Fatalf("CallService = %v", o)
 	}
+	noToken(t, "CallService", o)
 	hits := ha.all()
 	want := []hit{
 		{"GET", "/manifest.json", "", "", ""},
@@ -1164,6 +1186,7 @@ func TestClientNoRedirect(t *testing.T) {
 	if o.OK() || o.Status != http.StatusFound {
 		t.Errorf("outcome %+v, want the 302 itself", o)
 	}
+	noToken(t, "redirect", o)
 	if n := len(target.all()); n != 0 {
 		t.Errorf("the redirect target got %d request(s), want 0", n)
 	}
@@ -1181,9 +1204,11 @@ func TestClientNoProxy(t *testing.T) {
 	srv := httptest.NewServer(&fakeHA{})
 	defer srv.Close()
 	c := NewClient(portOf(t, srv.URL), sentinel, short)
-	if o := c.CallService(context.Background(), "ingress", "reload", nil); !o.OK() {
+	o := c.CallService(context.Background(), "ingress", "reload", nil)
+	if !o.OK() {
 		t.Errorf("outcome %+v", o)
 	}
+	noToken(t, "proxy", o)
 	if n := len(proxy.all()); n != 0 {
 		t.Errorf("the proxy got %d request(s), want 0", n)
 	}
@@ -1237,6 +1262,7 @@ func TestDiscoverTLS(t *testing.T) {
 	if !o.OK() || state != "RUNNING" {
 		t.Fatalf("State over TLS = %q, %+v", state, o)
 	}
+	noToken(t, "TLS", o)
 	if strings.Join(c.attempts, ",") != "http,https" {
 		t.Errorf("attempts %v, want [http https]", c.attempts)
 	}
@@ -1270,6 +1296,7 @@ func TestDiscoverMalformedTriesHTTPS(t *testing.T) {
 	if o.OK() || strings.Join(c.attempts, ",") != "http,https" {
 		t.Errorf("outcome %+v, attempts %v; want a failure after http and https", o, c.attempts)
 	}
+	noToken(t, "malformed", o)
 }
 
 // T2, M19: a refused port and a plain 404 never try https; a listener that
@@ -1315,6 +1342,46 @@ func TestDiscoverNoHTTPS(t *testing.T) {
 	}
 	noToken(t, "silent", o)
 }
+
+// T2, M31 (D9, ban.py:84-88): a banned address gets 403 on every request,
+// the unauthenticated discovery included; that is banned, not "answered
+// 403", and no https attempt follows.
+func TestDiscoverBanned(t *testing.T) {
+	ha := &fakeHA{}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ha.ServeHTTP(httptest.NewRecorder(), r) // record the hit only
+		w.WriteHeader(http.StatusForbidden)
+	}))
+	defer srv.Close()
+	c := NewClient(portOf(t, srv.URL), sentinel, short)
+	state, o := c.State(context.Background())
+	if state != "" || o.Kind != OutcomeBanned || o.Status != 403 || o.String() != "banned (403)" {
+		t.Errorf("State on a banned address = %q, %+v; want banned (403)", state, o)
+	}
+	if strings.Join(c.attempts, ",") != "http" {
+		t.Errorf("attempts %v, want [http]", c.attempts)
+	}
+	for _, h := range ha.all() {
+		if h.auth != "" || h.path != "/manifest.json" {
+			t.Errorf("a banned discovery went on to %s %s (auth %q)", h.method, h.path, h.auth)
+		}
+	}
+	noToken(t, "banned", o)
+}
+
+// D6, M34, M35: zero options mean 5 s per discovery attempt, 5 s for State
+// and 30 s for a call (the 45 s worst case); a set field overrides only
+// itself.
+func TestDefaultTimeouts(t *testing.T) {
+	d, s, c := Options{}.effective()
+	if d != 5*time.Second || s != 5*time.Second || c != 30*time.Second {
+		t.Errorf("Options{}.effective() = %v, %v, %v; want 5s, 5s, 30s", d, s, c)
+	}
+	d, s, c = Options{CallTimeout: time.Second}.effective()
+	if d != 5*time.Second || s != 5*time.Second || c != time.Second {
+		t.Errorf("CallTimeout 1s: %v, %v, %v; want 5s, 5s, 1s", d, s, c)
+	}
+}
 ```
 
 - [ ] **Step 2: Run them and see them fail.**
@@ -1329,15 +1396,15 @@ FAIL
 internal/haapi/client_test.go:22:13: undefined: Options
 internal/haapi/client_test.go:81:43: undefined: Outcome
 internal/haapi/client_test.go:105:7: undefined: NewClient
-internal/haapi/client_test.go:139:10: undefined: OutcomeKind
-internal/haapi/client_test.go:142:9: undefined: OutcomeOK
-internal/haapi/client_test.go:143:9: undefined: OutcomeBadRequest
-internal/haapi/client_test.go:144:9: undefined: OutcomeUnauthorized
-internal/haapi/client_test.go:145:9: undefined: OutcomeBanned
-internal/haapi/client_test.go:146:9: undefined: OutcomeOther
+internal/haapi/client_test.go:142:10: undefined: OutcomeKind
+internal/haapi/client_test.go:145:9: undefined: OutcomeOK
+internal/haapi/client_test.go:146:9: undefined: OutcomeBadRequest
+internal/haapi/client_test.go:147:9: undefined: OutcomeUnauthorized
+internal/haapi/client_test.go:148:9: undefined: OutcomeBanned
+internal/haapi/client_test.go:149:9: undefined: OutcomeOther
 ```
 
-- [ ] **Step 3: Implement.** Create `internal/haapi/client.go`. The transport has `Proxy: nil`, `InsecureSkipVerify: true` (the host is always `127.0.0.1`) and keep-alives off; the `http.Client` has `CheckRedirect` returning `http.ErrUseLastResponse`. Discovery sends no `Authorization`; `notHTTP` is the D6 trigger for the https attempt (EOF, unexpected EOF, connection reset, "malformed HTTP"; never refused or timed out). `shortErr` strips `url.Error`'s method and URL:
+- [ ] **Step 3: Implement.** Create `internal/haapi/client.go`. The transport has `Proxy: nil`, `InsecureSkipVerify: true` (the host is always `127.0.0.1`) and keep-alives off; the `http.Client` has `CheckRedirect` returning `http.ErrUseLastResponse`. Discovery sends no `Authorization`, and maps a 403 to `OutcomeBanned` (G4); `notHTTP` is the D6 trigger for the https attempt (EOF, unexpected EOF, connection reset, "malformed HTTP"; never refused or timed out). `shortErr` strips `url.Error`'s method and URL:
 
 ```go
 package haapi
@@ -1442,6 +1509,15 @@ func orDefault(d, def time.Duration) time.Duration {
 	return d
 }
 
+// effective is the timeouts in use: the D6 defaults (5 s per discovery
+// attempt, 5 s for State, 30 s for a service call) for every zero field, so
+// a hung HA delays a fallback restart by at most 45 s.
+func (o Options) effective() (discover, state, call time.Duration) {
+	return orDefault(o.DiscoverTimeout, 5*time.Second),
+		orDefault(o.StateTimeout, 5*time.Second),
+		orDefault(o.CallTimeout, 30*time.Second)
+}
+
 // Client talks to HA on 127.0.0.1:port. It never uses a proxy, never follows
 // a redirect and sends the token only after discovery found HA (D6).
 type Client struct {
@@ -1479,7 +1555,8 @@ func (c *Client) url(scheme, path string) string {
 
 // Discover finds the scheme with an unauthenticated GET /manifest.json: plain
 // HTTP first, https only when the plain attempt was accepted but not answered
-// in HTTP (D6). The first 200 fixes the scheme for this client.
+// in HTTP (D6). The first 200 fixes the scheme for this client. A 403 is a
+// ban (OutcomeBanned); any other non-200 is OutcomeOther.
 func (c *Client) Discover(ctx context.Context) Outcome {
 	if c.scheme != "" {
 		return Outcome{Kind: OutcomeOK, Status: http.StatusOK}
@@ -1493,7 +1570,8 @@ func (c *Client) Discover(ctx context.Context) Outcome {
 
 func (c *Client) probe(ctx context.Context, scheme string) (Outcome, error) {
 	c.attempts = append(c.attempts, scheme)
-	ctx, cancel := context.WithTimeout(ctx, orDefault(c.opts.DiscoverTimeout, 5*time.Second))
+	discover, _, _ := c.opts.effective()
+	ctx, cancel := context.WithTimeout(ctx, discover)
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.url(scheme, "/manifest.json"), nil)
 	if err != nil {
@@ -1505,7 +1583,14 @@ func (c *Client) probe(ctx context.Context, scheme string) (Outcome, error) {
 	}
 	io.Copy(io.Discard, io.LimitReader(resp.Body, maxBody))
 	resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
+	switch resp.StatusCode {
+	case http.StatusOK:
+	case http.StatusForbidden:
+		// HA's ban middleware answers 403 to every request from a banned
+		// address, before auth, so discovery sees the ban too (D9).
+		return Outcome{Kind: OutcomeBanned, Status: http.StatusForbidden}, nil
+	default:
+		// Unauthenticated: a 401 here is not a token rejection (G4).
 		return Outcome{Kind: OutcomeOther, Status: resp.StatusCode}, nil
 	}
 	c.scheme = scheme
@@ -1567,7 +1652,8 @@ func (c *Client) do(ctx context.Context, timeout time.Duration, method, path str
 // State is GET /api/config's "state": RUNNING once integration setup is done
 // (D8c).
 func (c *Client) State(ctx context.Context) (string, Outcome) {
-	b, o := c.do(ctx, orDefault(c.opts.StateTimeout, 5*time.Second), http.MethodGet, "/api/config", nil)
+	_, timeout, _ := c.opts.effective()
+	b, o := c.do(ctx, timeout, http.MethodGet, "/api/config", nil)
 	if !o.OK() {
 		return "", o
 	}
@@ -1592,14 +1678,15 @@ func (c *Client) CallService(ctx context.Context, domain, service string, data a
 		body = b
 	}
 	path := "/api/services/" + url.PathEscape(domain) + "/" + url.PathEscape(service)
-	_, o := c.do(ctx, orDefault(c.opts.CallTimeout, 30*time.Second), http.MethodPost, path, body)
+	_, _, timeout := c.opts.effective()
+	_, o := c.do(ctx, timeout, http.MethodPost, path, body)
 	return o
 }
 ```
 
 - [ ] **Step 4: Run them and see them pass.**
 
-Run: `gofmt -w internal/haapi && go vet ./internal/haapi/ && go test ./internal/haapi/ -v -run 'TestClient|TestDiscover'`
+Run: `gofmt -w internal/haapi && go vet ./internal/haapi/ && go test ./internal/haapi/ -v -run 'TestClient|TestDiscover|TestDefaultTimeouts'`
 Expected: every test `PASS`, the package in about 1.3 s.
 
 - [ ] **Step 5: Commit.**
@@ -1860,9 +1947,9 @@ git commit -m "feat(ingress): the D8 reload-or-restart decision, pure (W-15 D8, 
 
 **Interfaces:**
 - Consumes: Task 1's `cfg.HAPort()`; Task 2's `LoadToken`, `Marker`, `Mark`, `SaveToken`; Task 3's `NewClient`, `Options`; Task 4's decision functions; `hassIngressManifestPath`; the test helpers `syncFake`, `withManifest`, `manifestJSON`, `zwaveCfg`, `includeYAMLLine`, `unchangedMsg`, `keyRestart`, `keyWriteIngress`, `keyCatIngres`, `keyRunning`, `keyExistsHA`, `keyHashHA`, `mustParse`, `modelBNodeRED` (existing test files).
-- Produces: `ingressResult` with `ingressNone`, `ingressReloaded`, `ingressRestarted`; `applyIngress(cli *docker.Client, cfg config.Config, force bool, ha haReconcile, w io.Writer) (ingressResult, error)`; `haReconcileOf([]reconcile.Result) haReconcile`; `haClient` interface (`State`, `CallService`); `var newHAClient func(port int, token string) haClient` (tests swap it); `haAPIDir() string` (`$SNAP_COMMON/ha-api`, "" outside a snap); `markFor(dir string, o haapi.Outcome, now time.Time) error`; `reloadOrRestart(...)`. The test helpers `fakeHAClient`, `useFakeHA`, `haOK`, `haNone`, `w15Token` are reused by Task 6.
+- Produces: `ingressResult` with `ingressNone`, `ingressReloaded`, `ingressRestarted`; `applyIngress(cli *docker.Client, cfg config.Config, force bool, ha haReconcile, w io.Writer) (ingressResult, error)`; `haReconcileOf([]reconcile.Result) haReconcile`; `haClient` interface (`State`, `CallService`); `var newHAClient func(port int, token string) haClient` (tests swap it); `haAPIDir() string` (`$SNAP_COMMON/ha-api`, "" outside a snap); `markFor(dir string, o haapi.Outcome, now time.Time) error`; `reloadOrRestart(...)`. The test helpers `fakeHAClient`, `useFakeHA`, `haOK`, `haNone`, `w15Token` are reused by Task 6; `noTokenInDocker(t, name, *fakeRunner)` fails when any docker argument list or piped stdin carries the token.
 
-- [ ] **Step 1: Write the failing tests.** Create `cmd/launcher/reload_test.go`. Every case stores the token under a temp `$SNAP_COMMON` (`useFakeHA`) and swaps `newHAClient`; `TestApplyIngressRealClient` keeps the production client and points `ha-api.port` at an `httptest` server on 127.0.0.1:
+- [ ] **Step 1: Write the failing tests.** Create `cmd/launcher/reload_test.go`. Every case stores the token under a temp `$SNAP_COMMON` (`useFakeHA`) and swaps `newHAClient`; `TestApplyIngressRealClient` and `TestApplyIngressBannedAtDiscovery` keep the production client and point `ha-api.port` at an `httptest` server on 127.0.0.1:
 
 ```go
 package main
@@ -1882,6 +1969,7 @@ import (
 
 	"github.com/giaever-online-iot/home-assistant/internal/config"
 	"github.com/giaever-online-iot/home-assistant/internal/docker"
+	"github.com/giaever-online-iot/home-assistant/internal/dockerargs"
 	"github.com/giaever-online-iot/home-assistant/internal/haapi"
 	"github.com/giaever-online-iot/home-assistant/internal/ingress"
 	"github.com/giaever-online-iot/home-assistant/internal/reconcile"
@@ -1945,6 +2033,22 @@ var haNone = haReconcile{Action: reconcile.ActionNone}
 
 // T4, M15: a reload does not restart, says so, and `ingress sync` does not
 // claim "panels unchanged".
+// noTokenInDocker fails when the token reached docker: an argument list or a
+// file written into a container (D2c, M32, M33).
+func noTokenInDocker(t *testing.T, name string, f *fakeRunner) {
+	t.Helper()
+	for _, c := range f.calls {
+		if strings.Contains(c, w15Token) {
+			t.Errorf("%s: a docker call carries the token: %q", name, c)
+		}
+	}
+	for k, v := range f.stdin {
+		if strings.Contains(v, w15Token) {
+			t.Errorf("%s: the stdin of %q carries the token", name, k)
+		}
+	}
+}
+
 func TestApplyIngressReloads(t *testing.T) {
 	ha := &fakeHAClient{state: "RUNNING", stateOut: haOK, callOut: haOK}
 	useFakeHA(t, ha, true)
@@ -1956,6 +2060,7 @@ func TestApplyIngressReloads(t *testing.T) {
 	if n := f.count(keyRestart); n != 0 {
 		t.Errorf("restart called %d times, want 0", n)
 	}
+	noTokenInDocker(t, "reload", f)
 	if ha.domain != "ingress" || ha.service != "reload" || ha.token != w15Token || ha.port != 8123 {
 		t.Errorf("client got %s.%s on port %d", ha.domain, ha.service, ha.port)
 	}
@@ -2044,6 +2149,7 @@ func TestApplyIngressFallsBackToRestart(t *testing.T) {
 		if strings.Contains(buf.String(), w15Token) {
 			t.Errorf("%s: the output carries the token", tc.name)
 		}
+		noTokenInDocker(t, tc.name, f)
 	}
 }
 
@@ -2090,6 +2196,7 @@ func TestApplyIngressIncludeOnlyReloads(t *testing.T) {
 	if err != nil || res != ingressReloaded || ha.calls != 1 || f.count(keyRestart) != 0 {
 		t.Errorf("include-only: %v, %v, %d call(s), %d restart(s); want a reload; output %q", res, err, ha.calls, f.count(keyRestart), buf.String())
 	}
+	noTokenInDocker(t, "include-only", f)
 }
 
 // T4, M23: reconcileSet hands HA's own action to applyIngress, so a
@@ -2150,6 +2257,65 @@ func TestApplyIngressRealClient(t *testing.T) {
 	if err != nil || res != ingressReloaded || reloads != 1 || f.count(keyRestart) != 0 {
 		t.Errorf("res %v, err %v, reloads %d, restarts %d; want one reload and no restart", res, err, reloads, f.count(keyRestart))
 	}
+	noTokenInDocker(t, "real client", f)
+}
+
+// T4, M31 (D9, ban.py:84-88): a banned address gets 403 even on the
+// unauthenticated /manifest.json. The production client reports the ban,
+// the change restarts with the ban line, the banned marker is written, and
+// the next change sends nothing.
+func TestApplyIngressBannedAtDiscovery(t *testing.T) {
+	t.Setenv("SNAP_COMMON", t.TempDir())
+	if err := haapi.SaveToken(haAPIDir(), w15Token); err != nil {
+		t.Fatal(err)
+	}
+	var hits int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits++
+		w.WriteHeader(http.StatusForbidden)
+	}))
+	defer srv.Close()
+	u, _ := url.Parse(srv.URL)
+	cfg := zwaveCfg
+	cfg.HAAPIPort = u.Port()
+	var buf bytes.Buffer
+	f := changedFake("1.4.0")
+	res, err := applyIngress(docker.NewWithRunner(f), cfg, false, haNone, &buf)
+	want := "Wrote 1 ingress panel(s); restarting Home Assistant (HA has banned this address (403); remove it from /config/ip_bans.yaml and restart HA)\n"
+	if err != nil || res != ingressRestarted || f.count(keyRestart) != 1 || buf.String() != want {
+		t.Errorf("banned: %v, %v, %d restart(s), output %q; want one restart with %q", res, err, f.count(keyRestart), buf.String(), want)
+	}
+	if m, ok := haapi.Marker(haAPIDir()); !ok || m.Kind != haapi.MarkBanned {
+		t.Errorf("marker %+v (present %v), want banned", m, ok)
+	}
+	before := hits
+	buf.Reset()
+	if _, err := applyIngress(docker.NewWithRunner(changedFake("1.4.0")), cfg, false, haNone, &buf); err != nil {
+		t.Fatal(err)
+	}
+	if hits != before || !strings.Contains(buf.String(), "(HA banned this address on ") {
+		t.Errorf("second change: %d request(s), output %q; want none and the marker line", hits-before, buf.String())
+	}
+}
+
+// G11, M36: a reconcile without a result for HA counts as an HA error, so
+// the change restarts (D8 row 2) and never reloads.
+func TestHAReconcileOfMissingHA(t *testing.T) {
+	for name, results := range map[string][]reconcile.Result{
+		"none":       nil,
+		"addon only": {{Name: "zwave-js-ui", Action: reconcile.ActionNone}},
+	} {
+		got := haReconcileOf(results)
+		if got.Err == nil {
+			t.Errorf("%s: haReconcileOf = %+v, want an error", name, got)
+		}
+		if ok, reason := reloadDecision(reloadInputs{HA: got}); ok || reason != "it was just started; a reload could race its own setup" {
+			t.Errorf("%s: decision %v %q, want a restart", name, ok, reason)
+		}
+	}
+	if got := haReconcileOf([]reconcile.Result{{Name: dockerargs.ContainerName, Action: reconcile.ActionNone}}); got.Err != nil || got.Action != reconcile.ActionNone {
+		t.Errorf("with HA: %+v, want its own result", got)
+	}
 }
 
 // D10, M28: for reconcile callers an ingress failure stays a warning; here
@@ -2180,6 +2346,7 @@ func TestApplyIngressLastPanelRemovedReloads(t *testing.T) {
 	if !strings.Contains(f.stdin[keyWriteIngress], "{}") || buf.String() != "Reloaded 0 ingress panel(s) without restarting Home Assistant.\n" {
 		t.Errorf("wrote %q, output %q", f.stdin[keyWriteIngress], buf.String())
 	}
+	noTokenInDocker(t, "last panel", f)
 }
 ```
 
@@ -2192,15 +2359,15 @@ Expected: FAIL, nothing of the wiring exists:
 FAIL	github.com/giaever-online-iot/home-assistant/cmd/launcher [build failed]
 FAIL
 # github.com/giaever-online-iot/home-assistant/cmd/launcher [github.com/giaever-online-iot/home-assistant/cmd/launcher.test]
-cmd/launcher/reload_test.go:53:9: undefined: haAPIDir
-cmd/launcher/reload_test.go:59:9: undefined: newHAClient
-cmd/launcher/reload_test.go:60:2: undefined: newHAClient
-cmd/launcher/reload_test.go:60:45: undefined: haClient
-cmd/launcher/reload_test.go:64:21: undefined: newHAClient
-cmd/launcher/reload_test.go:100:96: too many arguments in call to applyIngress
+cmd/launcher/reload_test.go:55:9: undefined: haAPIDir
+cmd/launcher/reload_test.go:61:9: undefined: newHAClient
+cmd/launcher/reload_test.go:62:2: undefined: newHAClient
+cmd/launcher/reload_test.go:62:45: undefined: haClient
+cmd/launcher/reload_test.go:66:21: undefined: newHAClient
+cmd/launcher/reload_test.go:119:96: too many arguments in call to applyIngress
 	have (*docker.Client, config.Config, bool, haReconcile, io.Writer)
 	want (*docker.Client, config.Config, bool, io.Writer)
-cmd/launcher/reload_test.go:101:26: undefined: ingressReloaded
+cmd/launcher/reload_test.go:120:26: undefined: ingressReloaded
 ```
 
 - [ ] **Step 3: Implement.** Create `cmd/launcher/reload.go`. The token and the marker are read once per change; the manifest only when rows 1–4 pass; a 401/403 from `State` or from the call writes the marker before the restart; the one line is `<prefix>; restarting Home Assistant (<reason>)`, or today's `<prefix>; restarting Home Assistant…` for `--force`:
@@ -2449,7 +2616,7 @@ diff --git a/cmd/launcher/main.go b/cmd/launcher/main.go
 
 - [ ] **Step 4: Run them and see them pass.**
 
-Run: `gofmt -w cmd/launcher && go vet ./... && go test ./cmd/launcher/ -v -run 'TestApplyIngress|TestReconcileSet|TestPreSwap|TestIngressSync' && go test ./...`
+Run: `gofmt -w cmd/launcher && go vet ./... && go test ./cmd/launcher/ -v -run 'TestApplyIngress|TestReconcileSet|TestPreSwap|TestIngressSync|TestHAReconcileOf' && go test ./...`
 Expected: every listed test `PASS` (the new ones and the unchanged `TestIngressSyncCompareFirst`, `TestReconcileSetWritesIngressBeforeSwap`, `TestReconcileSetCreateFallsBackToRestart`, `TestPreSwapIngressStoppedHA`), then `ok` for every package.
 
 - [ ] **Step 5: Commit.**
@@ -2471,15 +2638,20 @@ git commit -m "feat(ingress): reload panels through ingress.reload when a token 
 - Consumes: Task 2's store and marker; Task 5's `haClient`, `newHAClient`, `haAPIDir`, `markFor`, and the test helpers `fakeHAClient`, `haOK`, `w15Token`; Task 4's `markerWhen`, `markerDate`; `loadConfig` and `cfg.HAPort()`.
 - Produces: `apiTokenUsage`, `apiTokenNeedsRoot = "api-token needs root: run it with sudo"`; `apiTokenEnv{dir, euid, stdin, stdinTTY, readHidden, stdout, stderr, port, client, now}`; `defaultAPITokenEnv() apiTokenEnv`; `runAPIToken(args []string, env apiTokenEnv) error`; `markerLine(haapi.MarkerInfo) string`. `run("api-token")` calls `runAPIToken(os.Args[2:], defaultAPITokenEnv())` before `loadConfig` and `requireDocker`.
 
-- [ ] **Step 1: Write the failing tests.** Create `cmd/launcher/apitoken_test.go`:
+- [ ] **Step 1: Write the failing tests.** Create `cmd/launcher/apitoken_test.go`. `status` is matched as a whole (no length, prefix, suffix or hash can hide in it); the dispatch test runs with a `snapctl` whose config does not parse:
 
 ```go
 package main
 
 import (
 	"bytes"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -2550,8 +2722,11 @@ func TestAPITokenStatusHidesToken(t *testing.T) {
 		t.Fatal(err)
 	}
 	s := out.String()
-	if !strings.HasPrefix(s, "set (stored ") || !strings.Contains(s, "marker: rejected (401) on 2026-12-15 10:30") {
-		t.Errorf("status = %q", s)
+	// The whole output, so a length, prefix, suffix or hash cannot hide in it (D2a, M37).
+	want := regexp.MustCompile(`^set \(stored \d{4}-\d{2}-\d{2} \d{2}:\d{2}\)\n` +
+		`marker: rejected \(401\) on 2026-12-15 10:30: store a new token with: sudo home-assistant\.api-token set\n$`)
+	if !want.MatchString(s) {
+		t.Errorf("status = %q, want exactly the stored line and the marker line", s)
 	}
 	for i := 0; i+4 <= len(w15Token); i++ {
 		if strings.Contains(s, w15Token[i:i+4]) {
@@ -2649,9 +2824,16 @@ func TestAPITokenCheck(t *testing.T) {
 }
 
 // T7: the dispatch reaches runAPIToken before loadConfig and requireDocker,
-// so it runs with no snapctl and no docker (requireDocker would os.Exit).
+// so it runs with a broken snap config and no docker (requireDocker would
+// os.Exit).
 func TestRunAPITokenIsDockerFree(t *testing.T) {
-	t.Setenv("PATH", t.TempDir()) // no snapctl, no docker
+	// No docker, and a snapctl whose config does not parse, so loadConfig
+	// fails: api-token must not need it (G12, M38).
+	bin := t.TempDir()
+	if err := os.WriteFile(filepath.Join(bin, "snapctl"), []byte("#!/bin/sh\necho 'not json'\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin)
 	t.Setenv("SNAP_COMMON", t.TempDir())
 	old := os.Args
 	os.Args = []string{"launcher", "api-token", "status"}
@@ -2662,6 +2844,30 @@ func TestRunAPITokenIsDockerFree(t *testing.T) {
 	}
 	if os.Geteuid() == 0 && err != nil {
 		t.Errorf("run(api-token) as root = %v", err)
+	}
+}
+
+// T7, M31: check against a banned address, through the production client:
+// HA answers 403 to the unauthenticated discovery already.
+func TestAPITokenCheckBannedAtDiscovery(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusForbidden)
+	}))
+	defer srv.Close()
+	u, _ := url.Parse(srv.URL)
+	port, _ := strconv.Atoi(u.Port())
+	env, _ := tokenEnv(t, w15Token, nil)
+	env.port = func() (int, error) { return port, nil }
+	env.client = func(p int, tok string) haClient { return haapi.NewClient(p, tok, haapi.Options{}) }
+	if err := runAPIToken([]string{"set"}, env); err != nil {
+		t.Fatal(err)
+	}
+	err := runAPIToken([]string{"check"}, env)
+	if want := "banned (403: this address is in /config/ip_bans.yaml)"; err == nil || err.Error() != want {
+		t.Errorf("check = %v, want %q", err, want)
+	}
+	if m, ok := haapi.Marker(env.dir); !ok || m.Kind != haapi.MarkBanned {
+		t.Errorf("marker %+v (present %v), want banned", m, ok)
 	}
 }
 ```
@@ -2675,15 +2881,15 @@ Expected: FAIL:
 FAIL	github.com/giaever-online-iot/home-assistant/cmd/launcher [build failed]
 FAIL
 # github.com/giaever-online-iot/home-assistant/cmd/launcher [github.com/giaever-online-iot/home-assistant/cmd/launcher.test]
-cmd/launcher/apitoken_test.go:16:62: undefined: apiTokenEnv
-cmd/launcher/apitoken_test.go:19:9: undefined: apiTokenEnv
-cmd/launcher/apitoken_test.go:34:12: undefined: runAPIToken
-cmd/launcher/apitoken_test.go:40:12: undefined: runAPIToken
-cmd/launcher/apitoken_test.go:44:12: undefined: runAPIToken
-cmd/launcher/apitoken_test.go:54:12: undefined: runAPIToken
-cmd/launcher/apitoken_test.go:66:12: undefined: runAPIToken
-cmd/launcher/apitoken_test.go:73:12: undefined: runAPIToken
-cmd/launcher/apitoken_test.go:85:9: undefined: runAPIToken
+cmd/launcher/apitoken_test.go:21:62: undefined: apiTokenEnv
+cmd/launcher/apitoken_test.go:24:9: undefined: apiTokenEnv
+cmd/launcher/apitoken_test.go:39:12: undefined: runAPIToken
+cmd/launcher/apitoken_test.go:45:12: undefined: runAPIToken
+cmd/launcher/apitoken_test.go:49:12: undefined: runAPIToken
+cmd/launcher/apitoken_test.go:59:12: undefined: runAPIToken
+cmd/launcher/apitoken_test.go:71:12: undefined: runAPIToken
+cmd/launcher/apitoken_test.go:78:12: undefined: runAPIToken
+cmd/launcher/apitoken_test.go:93:9: undefined: runAPIToken
 ```
 
 - [ ] **Step 3: Implement.** Create `cmd/launcher/apitoken.go`. Order of checks: usage (exactly one known subcommand, so a token given as an argument is refused without echo), then `$SNAP_COMMON`, then the effective uid, then `CheckAccess` (EACCES/EPERM → the root message). A terminal gets the hidden prompt; anything else is read through `haapi.ReadToken`:
@@ -2997,11 +3203,10 @@ Expected: FAIL:
 
 ```
 --- FAIL: TestAppPlugs (0.00s)
-    snapcraft_test.go:93: daemon plugs = "[docker]", want "[docker, network]"
-    snapcraft_test.go:93: reconcile plugs = "[docker]", want "[docker, network]"
-    snapcraft_test.go:93: update plugs = "[docker]", want "[docker, network]"
     snapcraft_test.go:93: rollback plugs = "[docker]", want "[docker, network]"
     snapcraft_test.go:93: ingress plugs = "[docker]", want "[docker, network]"
+    snapcraft_test.go:93: daemon plugs = "[docker]", want "[docker, network]"
+    snapcraft_test.go:93: reconcile plugs = "[docker]", want "[docker, network]"
     snapcraft_test.go:92: app "api-token" not found under apps: in snapcraft.yaml
 FAIL
 FAIL	github.com/giaever-online-iot/home-assistant/cmd/launcher	0.004s
@@ -3143,7 +3348,7 @@ diff --git a/cmd/launcher/hassingress.go b/cmd/launcher/hassingress.go
 - [ ] **Step 2: Check.**
 
 Run: `grep -c 'api-token' README.md && grep -n 'Panel changes without a restart' README.md && gofmt -l . && go build ./...`
-Expected: a count of at least 10; line 25 (the Restarts note, with the anchor link) and the section heading; `gofmt -l .` prints nothing; the build is clean. Render the README on GitHub after the push and click the Restarts note's link: it must land on the section.
+Expected: a count of `8` (lines); line 25 (the Restarts note, with the anchor link) and the section heading; `gofmt -l .` prints nothing; the build is clean. Render the README on GitHub after the push and click the Restarts note's link: it must land on the section.
 
 - [ ] **Step 3: Commit.**
 
@@ -3204,7 +3409,7 @@ M = [
  ("M16c", H+"token.go", "\tb, err := os.ReadFile(filepath.Join(dir, tokenFile))\n\tif errors.Is(err, fs.ErrNotExist) {", "\tb, err := os.ReadFile(filepath.Join(dir, tokenFile))\n\tif err != nil {", "./internal/haapi/", "TestLoadToken"),
  ("M17", L+"reloaddecision.go", "case in.HA.Err != nil || in.HA.Action != reconcile.ActionNone:", "case in.HA.Err != nil:", "./cmd/launcher/", "TestReloadDecision|TestApplyIngressFallsBackToRestart"),
  ("M18", L+"reloaddecision.go", "if state != \"RUNNING\" {", "if state != \"RUNNING\" && state != \"STARTING\" {", "./cmd/launcher/", "TestReadyReason|TestApplyIngressFallsBackToRestart"),
- ("M19a", H+"client.go", "ctx, cancel := context.WithTimeout(ctx, orDefault(c.opts.DiscoverTimeout, 5*time.Second))", "ctx, cancel := context.WithCancel(ctx)", "./internal/haapi/", "TestDiscoverNoHTTPS"),
+ ("M19a", H+"client.go", "ctx, cancel := context.WithTimeout(ctx, discover)", "_ = discover\n\tctx, cancel := context.WithCancel(ctx)", "./internal/haapi/", "TestDiscoverNoHTTPS"),
  ("M19b", H+"client.go", "if err != nil && notHTTP(err) {", "if err != nil {", "./internal/haapi/", "TestDiscoverNoHTTPS"),
  ("M20", L+"apitoken.go", "haapi.ClearMarker(env.dir, haapi.MarkBanned)", "haapi.ClearMarker(env.dir)", "./cmd/launcher/", "TestAPITokenCheck"),
  ("M21", L+"reload.go", "return restart(withMark(reason, markFor(dir, o, time.Now())))", "return restart(reason)", "./cmd/launcher/", "TestApplyIngressFallsBackToRestart|TestApplyIngressMarkerStopsRequests"),
@@ -3217,6 +3422,17 @@ M = [
  ("M28", L+"main.go", "\t\tfmt.Fprintln(os.Stderr, \"warning: ingress sync:\", err)\n", "\t\treturn results, err\n", "./cmd/launcher/", "TestReconcileSetIngressErrorIsWarning"),
  ("M29", L+"apitoken.go", "\tif len(args) != 1 {\n\t\treturn errors.New(apiTokenUsage)\n\t}\n", "\tif len(args) > 1 {\n\t\treturn fmt.Errorf(\"%s: unexpected %q\", apiTokenUsage, args[1])\n\t}\n\tif len(args) != 1 {\n\t\treturn errors.New(apiTokenUsage)\n\t}\n", "./cmd/launcher/", "TestAPITokenStatusHidesToken"),
  ("M30", L+"reload.go", "return restart(withMark(outcomeReason(o), markFor(dir, o, time.Now())))", "return restart(withMark(outcomeReason(o)+\" with token \"+token, markFor(dir, o, time.Now())))", "./cmd/launcher/", "TestApplyIngressFallsBackToRestart"),
+ # Plan review of 684fc25 (findings 1, 2, 3, 4, 7):
+ ("M31a", H+"client.go", "\tcase http.StatusForbidden:\n", "\tcase -1:\n", "./internal/haapi/", "TestDiscoverBanned"),
+ ("M31b", H+"client.go", "\tcase http.StatusForbidden:\n", "\tcase -1:\n", "./cmd/launcher/", "TestApplyIngressBannedAtDiscovery|TestAPITokenCheckBannedAtDiscovery"),
+ ("M32", L+"reload.go", "\tif ok, reason := readyReason(state, o); !ok {\n", "\tif ok, reason := readyReason(state, o); !ok {\n\t\tcli.ExecCheck(dockerargs.ContainerName, \"true\", token)\n", "./cmd/launcher/", "TestApplyIngressFallsBackToRestart"),
+ ("M33", L+"reload.go", "\tfmt.Fprintf(w, \"Reloaded %d", "\tcli.WriteFile(dockerargs.ContainerName, \"/config/x\", token)\n\tfmt.Fprintf(w, \"Reloaded %d", "./cmd/launcher/", "TestApplyIngressReloads|TestApplyIngressRealClient|TestApplyIngressIncludeOnlyReloads|TestApplyIngressLastPanelRemovedReloads"),
+ ("M34", H+"client.go", "orDefault(o.DiscoverTimeout, 5*time.Second)", "orDefault(o.DiscoverTimeout, 5*time.Hour)", "./internal/haapi/", "TestDefaultTimeouts"),
+ ("M35", H+"client.go", "orDefault(o.CallTimeout, 30*time.Second)", "orDefault(o.CallTimeout, 30*time.Hour)", "./internal/haapi/", "TestDefaultTimeouts"),
+ ("M35s", H+"client.go", "orDefault(o.StateTimeout, 5*time.Second)", "orDefault(o.StateTimeout, 5*time.Hour)", "./internal/haapi/", "TestDefaultTimeouts"),
+ ("M36", L+"reload.go", "return haReconcile{Action: reconcile.ActionNone, Err: errors.New(\"no reconcile result for Home Assistant\")}", "_ = errors.New\n\treturn haReconcile{Action: reconcile.ActionNone}", "./cmd/launcher/", "TestHAReconcileOfMissingHA"),
+ ("M37", L+"apitoken.go", "fmt.Fprintf(env.stdout, \"set (stored %s)\\n\", stored.Local().Format(markerDate))", "tok, _ := haapi.LoadToken(env.dir)\n\t\tfmt.Fprintf(env.stdout, \"set (stored %s, %d bytes)\\n\", stored.Local().Format(markerDate), len(tok))", "./cmd/launcher/", "TestAPITokenStatusHidesToken"),
+ ("M38", L+"main.go", "\tif cmd == \"api-token\" {\n\t\treturn runAPIToken(os.Args[2:], defaultAPITokenEnv())\n\t}\n\tcfg, err := loadConfig()\n\tif err != nil {\n\t\treturn err\n\t}\n", "\tcfg, err := loadConfig()\n\tif err != nil {\n\t\treturn err\n\t}\n\tif cmd == \"api-token\" {\n\t\treturn runAPIToken(os.Args[2:], defaultAPITokenEnv())\n\t}\n", "./cmd/launcher/", "TestRunAPITokenIsDockerFree"),
 ]
 only = sys.argv[2:]
 for m in M:
@@ -3242,12 +3458,12 @@ for m in M:
         open(path, "w").write(src)
 ```
 
-The pre-check printed RED for all 36 entries (M1–M30 with M8a/b, M10a/b, M14a/b, M16a–c, M19a/b), each with the test names in the coverage table.
+The pre-check printed RED for all 46 entries (M1–M38 with M8a/b, M10a/b, M14a/b, M16a–c, M19a/b, M31a/b, M35s), each with the test names in the coverage table.
 
 - [ ] **Step 4: Push the branch.**
 
 Run: `git status --short && git log --oneline e0bc408..HEAD && git push origin feat/ingress-reload`
-Expected: a clean tree, the eight task commits (plus the plan commit), and the push. Report the head commit on W-15. The controller arranges the branch review and the PR; CI builds the snap for every arch and publishes it to `latest/edge/pr<N>`.
+Expected: a clean tree, the eight task commits (plus the plan commits), and the push. Report the head commit on W-15. The controller arranges the branch review and the PR; CI builds the snap for every arch and publishes it to `latest/edge/pr<N>`.
 
 ---
 
