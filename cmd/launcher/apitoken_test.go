@@ -211,6 +211,29 @@ func TestAPITokenCheckMarkerWriteFails(t *testing.T) {
 	}
 }
 
+// D2a: any other answer is "unreachable (<the true answer>)", and writes no
+// marker.
+func TestAPITokenCheckOtherAnswers(t *testing.T) {
+	for _, tc := range []struct {
+		o   haapi.Outcome
+		err string
+	}{
+		{haapi.Outcome{Kind: haapi.OutcomeStopping, Status: 503}, "unreachable (Home Assistant is stopping)"},
+		{haapi.Outcome{Kind: haapi.OutcomeOther, Status: 500}, "unreachable (Home Assistant answered 500)"},
+	} {
+		env, _ := tokenEnv(t, w15Token, &fakeHAClient{stateOut: tc.o})
+		if err := runAPIToken([]string{"set"}, env); err != nil {
+			t.Fatal(err)
+		}
+		if err := runAPIToken([]string{"check"}, env); err == nil || err.Error() != tc.err {
+			t.Errorf("%v: err = %v, want %q", tc.o.Kind, err, tc.err)
+		}
+		if m, ok := haapi.Marker(env.dir); ok {
+			t.Errorf("%v: marker %+v written", tc.o.Kind, m)
+		}
+	}
+}
+
 // T7: the dispatch reaches runAPIToken before loadConfig and requireDocker,
 // so it runs with a broken snap config and no docker (requireDocker would
 // os.Exit).
