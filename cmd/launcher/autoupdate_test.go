@@ -501,3 +501,24 @@ func TestRollbackExistsErrorStopsBeforeTheRestore(t *testing.T) {
 		t.Errorf("saved phase %q, bad %+v; want rolling-back, no bad", saved.Phase, u.st.Bad)
 	}
 }
+
+// Task review (D19): without the running digest no removal list is
+// computed: an unreadable or missing digest skips the image cleanup with a
+// note, so the running image is never a removal candidate.
+func TestCleanupSkipsWithoutTheRunningDigest(t *testing.T) {
+	for name, breakIt := range map[string]func(f *fakeRunner){
+		"inspect error": func(f *fakeRunner) { f.errs[keyHAImageID] = errors.New("Cannot connect to the Docker daemon") },
+		"no digest":     func(f *fakeRunner) { f.outputs[keyRepoDigests("sha256:img-old")] = "" },
+	} {
+		f := auBox("sha256:new")
+		breakIt(f)
+		u, out := newTestUpdater(t, f, `{}`, autoupdate.State{}, allHealthy)
+		u.cleanupImages("sha256:new")
+		if n := f.count("image rm "); n != 0 {
+			t.Errorf("%s: %d images removed; calls:\n%s", name, n, strings.Join(f.calls, "\n"))
+		}
+		if !strings.Contains(out.String(), "image cleanup skipped") {
+			t.Errorf("%s: no note; output %q", name, out.String())
+		}
+	}
+}

@@ -123,14 +123,6 @@ func (u *updater) setPhase(p autoupdate.Phase) {
 	u.save()
 }
 
-func (u *updater) runningDigest() string {
-	d, err := u.cli.ContainerRepoDigest(dockerargs.ContainerName, u.cfg.ImageRegistry)
-	if err != nil {
-		return ""
-	}
-	return d
-}
-
 // haDigest reads the HA container that exists now: absent, or its digest of
 // image.registry ("" for none). A docker error is returned, never read as
 // "absent" or "no digest": cannot tell is not absent (D13; controller
@@ -414,13 +406,23 @@ func (u *updater) pruneSnapshots() {
 
 // cleanupImages removes the images of image.registry outside {running,
 // candidate, previous} (D19). Never forced; failures are only reported.
+// Without the running digest there is no removal list at all.
 func (u *updater) cleanupImages(candidate string) {
+	running, err := u.cli.ContainerRepoDigest(dockerargs.ContainerName, u.cfg.ImageRegistry)
+	if err != nil || running == "" {
+		why := "no digest of " + u.cfg.ImageRegistry
+		if err != nil {
+			why = err.Error()
+		}
+		u.progress("note: image cleanup skipped: Home Assistant's running digest cannot be read (%s)", why)
+		return
+	}
 	images, err := u.cli.RepoImages(u.cfg.ImageRegistry)
 	if err != nil {
 		u.progress("warning: listing images: %v", err)
 		return
 	}
-	for _, id := range autoupdate.ImagesToRemove(images, u.runningDigest(), candidate, u.st.Previous) {
+	for _, id := range autoupdate.ImagesToRemove(images, running, candidate, u.st.Previous) {
 		if err := u.cli.RemoveImage(id); err != nil {
 			u.progress("note: image %s not removed: %v", id, err)
 		}
