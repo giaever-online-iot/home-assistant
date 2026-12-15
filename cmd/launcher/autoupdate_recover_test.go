@@ -335,3 +335,38 @@ func TestDaemonDockerErrorDoesNotReconcile(t *testing.T) {
 		}
 	}
 }
+
+// Controller ruling Q1 B (D13): recovery whose re-pin fails keeps the phase
+// and is transient (tick); the daemon exits before its reconcile, which
+// would otherwise see an unpinned spec and pull the floating tag (R1).
+func TestRecoveryPinFailureKeepsThePhase(t *testing.T) {
+	unpinned := recRun
+	unpinned.Unpinned = true
+	for _, phase := range []autoupdate.Phase{autoupdate.PhaseSnapshotted, autoupdate.PhaseUnpinned} {
+		f := auBox("sha256:new")
+		f.errs[pinOld] = errSnapctl
+		u, _ := newTestUpdater(t, f, `{}`, inPhase(phase, unpinned), allHealthy)
+		got := u.recover(actorTick)
+		if got.result != autoupdate.ResultTransient || u.st.Phase != phase || u.st.AutoPin != "" {
+			t.Errorf("%s: result %v %q, phase %q, autoPin %q; want transient, phase kept, no autoPin", phase, got.result, got.message, u.st.Phase, u.st.AutoPin)
+		}
+	}
+	f, path, cfg := daemonBox(t, inPhase(autoupdate.PhaseUnpinned, unpinned), "old", `{}`)
+	f.errs[pinOld] = errSnapctl
+	reconciled := false
+	err := daemonSequence(daemonDeps{
+		acquire:    func() (func(), error) { return func() {}, nil },
+		loadConfig: func() (config.Config, error) { return cfg, nil },
+		prepare: func(c config.Config) (config.Config, bool, error) {
+			return daemonRecover(docker.NewWithRunner(f), c, fakeSnapctl{f}, path, &bytes.Buffer{})
+		},
+		reconcile: func(config.Config, bool) error { reconciled = true; return nil },
+		follow:    func() error { return nil },
+	})
+	if err == nil || reconciled {
+		t.Errorf("daemon: err %v, reconciled %v; want an error and no reconcile", err, reconciled)
+	}
+	if st, _ := autoupdate.Load(path); st.Phase != autoupdate.PhaseUnpinned {
+		t.Errorf("daemon: phase %q, want unpinned", st.Phase)
+	}
+}

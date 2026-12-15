@@ -52,13 +52,18 @@ func (u *updater) recover(a actor) outcome {
 		}
 		_ = u.cli.Run(backup.RemovePartialArgs(dockerargs.ImageRef(u.cfg), rec.Snapshot))
 		if rec.Unpinned {
-			u.repin()
+			if err := u.repin(); err != nil {
+				return u.pinFailed(err)
+			}
 		}
 		u.setPhase(autoupdate.PhaseIdle)
 		return outcome{autoupdate.ResultInterrupted, fmt.Sprintf(interruptedMsg, rec.Old)}
 	case autoupdate.StepRepinIdle:
 		if rec.Unpinned {
-			u.repin() // before any reconcile: the spec hash then matches the old container (R1)
+			// Before any reconcile: the spec hash then matches the old container (R1).
+			if err := u.repin(); err != nil {
+				return u.pinFailed(err)
+			}
 		}
 		u.setPhase(autoupdate.PhaseIdle)
 		return outcome{autoupdate.ResultInterrupted, fmt.Sprintf(interruptedMsg, rec.Old)}
@@ -83,6 +88,15 @@ func (u *updater) recover(a actor) outcome {
 		return u.afterRollbackCheck("recovered after an interruption")
 	}
 	return outcome{}
+}
+
+// pinFailed keeps the phase: the next tick, or the daemon's next start,
+// re-pins. The daemon must not reconcile with an unpinned spec, which would
+// pull the floating tag (R1; controller ruling Q1 B).
+func (u *updater) pinFailed(err error) outcome {
+	u.unsafe = err
+	return outcome{autoupdate.ResultTransient, fmt.Sprintf("image.digest could not be set back to %s (%v); the interrupted run (phase %s) is left for the next try",
+		u.st.Run.Old, err, u.st.Phase)}
 }
 
 func describe(exists bool, digest string) string {

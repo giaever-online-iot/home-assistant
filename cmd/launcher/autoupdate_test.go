@@ -24,15 +24,18 @@ var auNow = time.Date(2026, 12, 15, 3, 15, 0, 0, time.UTC)
 
 // fakeSnapctl records snapctl set/unset as "<snapctl …>" markers in the
 // docker fake's call list, so tests can order them against docker calls.
+// A marker in the fake's errs fails that call (off by default).
 type fakeSnapctl struct{ f *fakeRunner }
 
 func (s fakeSnapctl) Set(k, v string) error {
-	s.f.calls = append(s.f.calls, "<snapctl set "+k+"="+v+">")
-	return nil
+	m := "<snapctl set " + k + "=" + v + ">"
+	s.f.calls = append(s.f.calls, m)
+	return s.f.errs[m]
 }
 func (s fakeSnapctl) Unset(k string) error {
-	s.f.calls = append(s.f.calls, "<snapctl unset "+k+">")
-	return nil
+	m := "<snapctl unset " + k + ">"
+	s.f.calls = append(s.f.calls, m)
+	return s.f.errs[m]
 }
 
 // auBox is a host with HA running image sha256:old while
@@ -422,5 +425,57 @@ func TestUpdateDigestInspectErrorIsTransient(t *testing.T) {
 	saved, _ := autoupdate.Load(u.statePath)
 	if u.st.Phase != autoupdate.PhaseRecreating || saved.Phase != autoupdate.PhaseRecreating || u.st.Bad != nil || saved.Run == nil {
 		t.Errorf("state %+v, saved %+v; want phase recreating with the run, no bad", u.st, saved)
+	}
+}
+
+const pinOld = "<snapctl set image.digest=sha256:old>"
+
+var errSnapctl = errors.New("snapctl: cannot communicate with server: connection refused")
+
+// Controller ruling Q1 B (D14): a pin that could not be set is never
+// "pinned". The rollback stops before the rm, restores nothing, keeps
+// phase rolling-back (recovery retries) and never claims "held at".
+func TestRollbackPinFailureStopsBeforeTheRemove(t *testing.T) {
+	f := auBox("sha256:new")
+	f.errs[pinOld] = errSnapctl
+	u, _ := newTestUpdater(t, f, `{}`, autoupdate.State{}, map[healthPurpose]bool{healthRollback: true})
+	got := u.check()
+	if got.result != autoupdate.ResultTransient || strings.Contains(got.message, "held at") {
+		t.Fatalf("result %v %q, want transient", got.result, got.message)
+	}
+	pin := indexOfCall(f.calls, pinOld)
+	if pin < 0 {
+		t.Fatalf("no pin attempt; calls:\n%s", strings.Join(f.calls, "\n"))
+	}
+	for _, c := range []string{keyRemoveHA, "run --rm", prefixRunHA, "<health rollback>"} {
+		if i := indexOfCall(f.calls[pin:], c); i >= 0 {
+			t.Errorf("%q after the failed pin; calls:\n%s", c, strings.Join(f.calls, "\n"))
+		}
+	}
+	saved, _ := autoupdate.Load(u.statePath)
+	if u.st.Phase != autoupdate.PhaseRollingBack || saved.Phase != autoupdate.PhaseRollingBack {
+		t.Errorf("phase %q (saved %q), want rolling-back", u.st.Phase, saved.Phase)
+	}
+	if u.st.AutoPin != "" || u.cfg.ImageDigest != "" {
+		t.Errorf("autoPin %q, cfg digest %q: recorded as pinned", u.st.AutoPin, u.cfg.ImageDigest)
+	}
+}
+
+// Controller ruling Q1 B (D12, D14): an abort whose re-pin fails starts HA
+// again but leaves phase unpinned, so recovery re-pins; never idle on an
+// unpinned box.
+func TestAbortPinFailureLeavesPhaseUnpinned(t *testing.T) {
+	f := auBox("sha256:new")
+	f.errs[keyHashHA] = errors.New("inspect failed") // the recreate fails before the rm
+	f.errs[pinOld] = errSnapctl
+	u, _ := newTestUpdater(t, f, `{"image":{"digest":"sha256:old"}}`, autoupdate.State{AutoPin: "sha256:old"}, allHealthy)
+	got := u.check()
+	if got.result != autoupdate.ResultTransient || !strings.Contains(got.message, "image.digest could not be set back to sha256:old") {
+		t.Fatalf("result %v %q, want transient naming the failed pin", got.result, got.message)
+	}
+	inOrder(t, f.calls, "<snapctl unset image.digest>", keyStartHA, pinOld)
+	saved, _ := autoupdate.Load(u.statePath)
+	if u.st.Phase != autoupdate.PhaseUnpinned || saved.Phase != autoupdate.PhaseUnpinned || saved.Run == nil || !saved.Run.Unpinned {
+		t.Errorf("phase %q, saved %+v; want phase unpinned with run.unpinned", u.st.Phase, saved)
 	}
 }

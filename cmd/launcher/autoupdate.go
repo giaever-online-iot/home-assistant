@@ -77,8 +77,9 @@ type updater struct {
 	precheck  func() bool                           // D11
 	health    func(healthPurpose) autoupdate.Report // D10
 	opts      runOpts
-	// unsafe is set when recovery cannot tell which HA container exists:
-	// the daemon must not reconcile then (controller ruling Q1 A).
+	// unsafe is set when recovery cannot tell which HA container exists, or
+	// could not re-pin: the daemon must not reconcile then (controller
+	// ruling Q1 A, B).
 	unsafe error
 }
 
@@ -256,22 +257,28 @@ func (u *updater) afterUpdateCheck() outcome {
 func (u *updater) abort(why string) outcome {
 	_ = u.cli.Start(dockerargs.ContainerName)
 	if u.st.Run != nil && u.st.Run.Unpinned {
-		u.repin()
+		if err := u.repin(); err != nil { // never idle on an unpinned box: recovery re-pins (controller ruling Q1 B)
+			u.setPhase(autoupdate.PhaseUnpinned)
+			return outcome{autoupdate.ResultTransient, fmt.Sprintf("%s; Home Assistant was started again on the old image; image.digest could not be set back to %s (%v); recovery retries the pin",
+				why, u.st.Run.Old, err)}
+		}
 	}
 	u.setPhase(autoupdate.PhaseIdle)
 	return outcome{autoupdate.ResultTransient, why + "; Home Assistant was started again on the old image; retrying next tick"}
 }
 
 // repin sets image.digest back to the run's old digest, in snapd and in
-// the loaded config.
-func (u *updater) repin() {
+// the loaded config. When snapctl fails nothing changes: could not pin is
+// never pinned (controller ruling Q1 B).
+func (u *updater) repin() error {
 	old := u.st.Run.Old
 	if err := u.snapctl.Set("image.digest", old); err != nil {
-		u.progress("warning: snapctl set image.digest=%s failed: %v", old, err)
+		return err
 	}
 	u.cfg.ImageDigest = old
 	u.st.AutoPin = old
 	u.save()
+	return nil
 }
 
 // removeWatch tells a failure before the rm from one after it (D12).
@@ -327,7 +334,9 @@ func (u *updater) rollbackPath(reason string) (outcome, bool) {
 	// After the save: device step S24 stops the run on this line, and
 	// recovery must then find phase rolling-back.
 	u.progress("rolling back to %s: %s", rec.Old, reason)
-	u.repin()
+	if err := u.repin(); err != nil {
+		return u.rollbackFailed("pinning image.digest="+rec.Old, err), false
+	}
 	if exists, _ := u.cli.Exists(dockerargs.ContainerName); exists {
 		if err := u.cli.Remove(dockerargs.ContainerName); err != nil {
 			return u.rollbackFailed("removing Home Assistant", err), false
