@@ -78,13 +78,14 @@ func TestParseWindow(t *testing.T) {
 }
 
 // D2: auto-update joins the namespaces the launcher reads from snapctl.
-// Containment, not equality: W-15 adds "ha-api" to the same list.
+// Containment, not equality. W-15 added "ha-api" to the same list; both
+// must be read (merge of main into W-18).
 func TestNamespacesIncludeAutoUpdate(t *testing.T) {
 	have := map[string]bool{}
 	for _, ns := range Namespaces {
 		have[ns] = true
 	}
-	for _, ns := range []string{"image", "docker", "ingress", "addons", "auto-update"} {
+	for _, ns := range []string{"image", "docker", "ingress", "addons", "ha-api", "auto-update"} {
 		if !have[ns] {
 			t.Errorf("Namespaces = %v, missing %q", Namespaces, ns)
 		}

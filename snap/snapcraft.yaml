@@ -76,19 +76,19 @@ apps:
     # leaves the unit failed for the whole boot; 10 s keeps retries below
     # the limit so the daemon comes up on its own once docker is ready.
     restart-delay: 10s
-    plugs: [docker]
+    plugs: [docker, network]
   reconcile:
     command: bin/launcher reconcile
-    plugs: [docker]
+    plugs: [docker, network]
   update:
     command: bin/launcher update
-    plugs: [docker]
+    plugs: [docker, network]
   backup:
     command: bin/launcher backup
     plugs: [docker]
   rollback:
     command: bin/launcher rollback
-    plugs: [docker]
+    plugs: [docker, network]
   check-config:
     command: bin/launcher check-config
     plugs: [docker]
@@ -100,7 +100,12 @@ apps:
     plugs: [docker]
   ingress:
     command: bin/launcher ingress
-    plugs: [docker]
+    plugs: [docker, network]
+  # W-15: the optional HA API token (root-only, docker-free). network is
+  # for `check`; the apps that can reach applyIngress plug it for the reload.
+  api-token:
+    command: bin/launcher api-token
+    plugs: [network]
   # W-18: opt-in automatic HA image updates (snap set auto-update.enabled=true).
   auto-update:
     command: bin/launcher auto-update

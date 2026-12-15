@@ -3,6 +3,7 @@ package config
 import (
 	"encoding/json"
 	"fmt"
+	"sort"
 	"strings"
 )
 
@@ -22,6 +23,8 @@ type Config struct {
 	ExtraArgs     string
 	Ingress       map[string]IngressSpec
 	Addons        map[string]AddonSpec
+	HAAPIPort     string   // ha-api.port as given; "" = unset (W-15 D7)
+	HAAPIKeys     []string // every other ha-api.* key, sorted; never values (D2b)
 	AutoUpdate    AutoUpdate
 }
 
@@ -59,6 +62,7 @@ type rawConfig struct {
 		RequireAdmin *bool  `json:"require-admin"`
 	} `json:"ingress"`
 	Addons     map[string]rawAddon `json:"addons"`
+	HAAPI      map[string]any      `json:"ha-api"`
 	AutoUpdate rawAutoUpdate       `json:"auto-update"`
 }
 
@@ -100,6 +104,16 @@ func Parse(data []byte) (Config, error) {
 			addons[name] = a.toSpec()
 		}
 	}
+	var haPort string
+	var haKeys []string
+	for k, v := range raw.HAAPI {
+		if k == "port" {
+			haPort = anyToString(v)
+			continue
+		}
+		haKeys = append(haKeys, k)
+	}
+	sort.Strings(haKeys)
 	return Config{
 		ImageRegistry: orDefault(raw.Image.Registry, defaultRegistry),
 		ImageChannel:  orDefault(raw.Image.Channel, defaultChannel),
@@ -115,6 +129,8 @@ func Parse(data []byte) (Config, error) {
 		ExtraArgs:     raw.Docker.ExtraArgs,
 		Ingress:       ingress,
 		Addons:        addons,
+		HAAPIPort:     haPort,
+		HAAPIKeys:     haKeys,
 		AutoUpdate:    raw.AutoUpdate.toSpec(),
 	}, nil
 }
@@ -169,6 +185,11 @@ func (c Config) Validate() (warnings []string, err error) {
 		}
 	}
 	if err := c.validateAddons(); err != nil {
+		return warnings, err
+	}
+	haWarnings, err := c.validateHAAPI()
+	warnings = append(warnings, haWarnings...)
+	if err != nil {
 		return warnings, err
 	}
 	if err := c.AutoUpdate.validate(); err != nil {

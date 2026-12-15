@@ -310,7 +310,8 @@ func (u *updater) recreateHA(force bool) (removed bool, err error) {
 		return w.removed, err
 	}
 	u.progress("reconcile %s: %s", spec.Name, act)
-	if _, err := applyIngress(u.cli, u.cfg, false, u.out); err != nil {
+	// W-15 D8: the panel step learns what this reconcile did to HA.
+	if _, err := applyIngress(u.cli, u.cfg, false, haReconcile{Action: act}, u.out); err != nil {
 		u.progress("warning: ingress sync: %v", err)
 	}
 	return w.removed, nil

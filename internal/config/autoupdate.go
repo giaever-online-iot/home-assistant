@@ -7,8 +7,8 @@ import (
 )
 
 // Namespaces are the snap config namespaces the launcher reads, one
-// `snapctl get -d <ns>` each (D2 adds auto-update).
-var Namespaces = []string{"image", "docker", "ingress", "addons", "auto-update"}
+// `snapctl get -d <ns>` each (W-15 adds ha-api; W-18 D2 adds auto-update).
+var Namespaces = []string{"image", "docker", "ingress", "addons", "ha-api", "auto-update"}
 
 // AutoUpdate is the auto-update.* namespace with defaults applied (D2).
 type AutoUpdate struct {

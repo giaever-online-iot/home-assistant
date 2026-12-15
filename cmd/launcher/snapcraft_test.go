@@ -108,3 +108,29 @@ func TestEmbedsTZData(t *testing.T) {
 		t.Error(`main.go does not import _ "time/tzdata"`)
 	}
 }
+
+// T6 (W-15 D5): every app that can reach applyIngress plugs network for the
+// loopback reload; api-token plugs network only (docker-free); the others
+// keep docker only.
+func TestAppPlugs(t *testing.T) {
+	want := map[string]string{
+		"daemon":       "[docker, network]",
+		"reconcile":    "[docker, network]",
+		"update":       "[docker, network]",
+		"rollback":     "[docker, network]",
+		"ingress":      "[docker, network]",
+		"api-token":    "[network]",
+		"install":      "[docker]",
+		"backup":       "[docker]",
+		"check-config": "[docker]",
+		"cli":          "[docker]",
+	}
+	for app, plugs := range want {
+		if got := snapcraftApp(t, app)["plugs"]; got != plugs {
+			t.Errorf("%s plugs = %q, want %q", app, got, plugs)
+		}
+	}
+	if got := snapcraftApp(t, "api-token")["command"]; got != "bin/launcher api-token" {
+		t.Errorf("api-token command = %q", got)
+	}
+}

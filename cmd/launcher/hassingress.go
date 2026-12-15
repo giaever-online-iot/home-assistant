@@ -58,6 +58,7 @@ func comparePluginVersion(a, b [3]int) int {
 //  2. Download the asset yourself; sha256sum and wc -c must match the API's digest and size.
 //  3. unzip -l: manifest.json at the root, with "version": "<v>".
 //  4. Diff the release's CONFIG_SCHEMA against what ingress.Render emits; check the README's minimum HA version.
+//     Re-read reload_config (W-15) before raising reloadFloor in reloaddecision.go.
 //  5. Update these four constants. The texts are built from hassIngressPinVersion, so only test expectations change.
 //  6. HASS_INGRESS_PIN_ONLINE=1 go test ./cmd/launcher -run TestHassIngressPinOnline
 //  7. Run the device acceptance (A1-A5) on one box.

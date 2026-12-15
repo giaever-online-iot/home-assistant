@@ -207,7 +207,7 @@ func preflightContainer(cli *docker.Client, cfg config.Config) error {
 
 func main() {
 	if len(os.Args) < 2 {
-		fmt.Fprintln(os.Stderr, "usage: launcher <daemon|reconcile|update|backup|rollback|check-config|cli|install|ingress|auto-update|validate|prune-config>")
+		fmt.Fprintln(os.Stderr, "usage: launcher <daemon|reconcile|update|backup|rollback|check-config|cli|install|ingress|api-token|auto-update|validate|prune-config>")
 		os.Exit(2)
 	}
 	if err := run(os.Args[1]); err != nil {
@@ -220,6 +220,11 @@ func run(cmd string) error {
 	// "prune-config" works on the raw config document, not the parsed one.
 	if cmd == "prune-config" {
 		return runPruneConfig()
+	}
+	// "api-token" is root-only and docker-free; it reads snap config only
+	// for `check` (W-15 D2a, D5).
+	if cmd == "api-token" {
+		return runAPIToken(os.Args[2:], defaultAPITokenEnv())
 	}
 	// The daemon takes the lock before it loads the config (D17).
 	if cmd == "daemon" {
@@ -350,7 +355,7 @@ func reconcileSetWith(cli *docker.Client, cfg config.Config, force, haNoPull, wi
 	}
 	// Panels are cosmetic, containers are the substance: ingress problems
 	// must never fail (or flap) the reconcile.
-	if _, err := applyIngress(cli, cfg, false, os.Stderr); err != nil {
+	if _, err := applyIngress(cli, cfg, false, haReconcileOf(results), os.Stderr); err != nil {
 		fmt.Fprintln(os.Stderr, "warning: ingress sync:", err)
 	}
 	return results, nil
