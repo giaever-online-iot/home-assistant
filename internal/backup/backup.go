@@ -102,3 +102,19 @@ func ParseLatest(lsOutput string) string {
 	}
 	return best
 }
+
+// DeleteArgs builds args that delete the named files of the backups volume
+// (D18 retention; the names come from autoupdate.SnapshotsToPrune, which
+// only ever returns auto-update-<ts>.tar.gz|.image).
+func DeleteArgs(image string, files []string) []string {
+	paths := make([]string, len(files))
+	for i, f := range files {
+		paths[i] = "/backups/" + f
+	}
+	return []string{
+		"run", "--rm",
+		"-v", BackupsVolume + ":/backups",
+		"--entrypoint", "sh",
+		image, "-c", "rm -f -- " + strings.Join(paths, " "),
+	}
+}

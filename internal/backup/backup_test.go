@@ -127,3 +127,12 @@ func TestParseLatestMixedPrefixes(t *testing.T) {
 		t.Errorf("ParseLatest mixed-prefix = %q, want manual-20260622-235959", got)
 	}
 }
+
+// D18: retention deletes named files only, through the backups volume.
+func TestDeleteArgs(t *testing.T) {
+	got := join(DeleteArgs("img:tag", []string{"auto-update-20261201-030000.tar.gz", "auto-update-20261201-030000.image"}))
+	want := "rm -f -- /backups/auto-update-20261201-030000.tar.gz /backups/auto-update-20261201-030000.image"
+	if !strings.Contains(got, want) {
+		t.Errorf("DeleteArgs = %s", got)
+	}
+}
