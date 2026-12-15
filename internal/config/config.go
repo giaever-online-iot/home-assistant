@@ -25,6 +25,7 @@ type Config struct {
 	Addons        map[string]AddonSpec
 	HAAPIPort     string   // ha-api.port as given; "" = unset (W-15 D7)
 	HAAPIKeys     []string // every other ha-api.* key, sorted; never values (D2b)
+	AutoUpdate    AutoUpdate
 }
 
 // IngressSpec is one hass_ingress sidebar panel that proxies to a backend URL.
@@ -60,8 +61,9 @@ type rawConfig struct {
 		WorkMode     string `json:"work-mode"`
 		RequireAdmin *bool  `json:"require-admin"`
 	} `json:"ingress"`
-	Addons map[string]rawAddon `json:"addons"`
-	HAAPI  map[string]any      `json:"ha-api"`
+	Addons     map[string]rawAddon `json:"addons"`
+	HAAPI      map[string]any      `json:"ha-api"`
+	AutoUpdate rawAutoUpdate       `json:"auto-update"`
 }
 
 const (
@@ -129,6 +131,7 @@ func Parse(data []byte) (Config, error) {
 		Addons:        addons,
 		HAAPIPort:     haPort,
 		HAAPIKeys:     haKeys,
+		AutoUpdate:    raw.AutoUpdate.toSpec(),
 	}, nil
 }
 
@@ -187,6 +190,9 @@ func (c Config) Validate() (warnings []string, err error) {
 	haWarnings, err := c.validateHAAPI()
 	warnings = append(warnings, haWarnings...)
 	if err != nil {
+		return warnings, err
+	}
+	if err := c.AutoUpdate.validate(); err != nil {
 		return warnings, err
 	}
 	return warnings, nil

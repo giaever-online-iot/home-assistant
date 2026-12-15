@@ -16,7 +16,10 @@ type fakeDocker struct {
 	removedNames []string         // every Remove call, in order
 	runErrs      map[string]error // fail Run when args contain this substring
 	pullErr      error
-	order        []string // "pull", "remove", "run" and the test's "hook", in call order
+	order        []string        // "pull", "remove", "run" and the test's "hook", in call order
+	images       map[string]bool // ImageExists answers (D26)
+	imageErr     error           // ImageExists fails (default nil)
+	inspected    bool            // ImageExists was asked
 }
 
 func (f *fakeDocker) Exists(string) (bool, error)             { return f.exists, nil }
@@ -51,6 +54,11 @@ func (f *fakeDocker) Run(args []string) error {
 }
 
 func (f *fakeDocker) ListByLabel(string) ([]string, error) { return f.labeled, nil }
+
+func (f *fakeDocker) ImageExists(image string) (bool, error) {
+	f.inspected = true
+	return f.images[image], f.imageErr
+}
 
 func spec() ContainerSpec {
 	return ContainerSpec{Name: "homeassistant", Image: "img:tag", WantHash: "want", RunArgs: []string{"run"}}
@@ -175,5 +183,45 @@ func TestBeforeSwapOnlyOnRecreate(t *testing.T) {
 	f := &fakeDocker{exists: true, hash: "stale"}
 	if act, err := Reconcile(f, spec(), false); err != nil || act != ActionRecreated {
 		t.Errorf("nil hook: act=%v err=%v, want a plain recreate", act, err)
+	}
+}
+
+// T18 (D26): with NoPullIfPresent and the image local, neither the create
+// nor the recreate pulls; with the image absent both pull as before.
+func TestNoPullIfPresent(t *testing.T) {
+	cases := []struct {
+		name     string
+		f        *fakeDocker
+		wantPull bool
+		wantAct  Action
+	}{
+		{"create, image present", &fakeDocker{exists: false, images: map[string]bool{"img:tag": true}}, false, ActionCreated},
+		{"recreate, image present", &fakeDocker{exists: true, hash: "stale", images: map[string]bool{"img:tag": true}}, false, ActionRecreated},
+		{"create, image absent", &fakeDocker{exists: false}, true, ActionCreated},
+		{"recreate, image absent", &fakeDocker{exists: true, hash: "stale"}, true, ActionRecreated},
+		// W-18 review 4b: cannot tell is not present; it pulls.
+		{"create, image inspect fails", &fakeDocker{exists: false, imageErr: errors.New("Cannot connect to the Docker daemon")}, true, ActionCreated},
+		{"recreate, image inspect fails", &fakeDocker{exists: true, hash: "stale", imageErr: errors.New("Cannot connect to the Docker daemon")}, true, ActionRecreated},
+	}
+	for _, tc := range cases {
+		s := spec()
+		s.NoPullIfPresent = true
+		act, err := Reconcile(tc.f, s, false)
+		if err != nil || act != tc.wantAct || tc.f.pulled != tc.wantPull {
+			t.Errorf("%s: act=%v err=%v pulled=%v; want %v, pulled=%v", tc.name, act, err, tc.f.pulled, tc.wantAct, tc.wantPull)
+		}
+	}
+}
+
+// T18 (D26): the flag unset pulls exactly as today, even with the image
+// local, and never asks whether it is.
+func TestPullsWithoutTheFlag(t *testing.T) {
+	for _, f := range []*fakeDocker{
+		{exists: false, images: map[string]bool{"img:tag": true}},
+		{exists: true, hash: "stale", images: map[string]bool{"img:tag": true}},
+	} {
+		if _, err := Reconcile(f, spec(), false); err != nil || !f.pulled || f.inspected {
+			t.Errorf("pulled=%v inspected=%v err=%v; want a pull and no image inspect", f.pulled, f.inspected, err)
+		}
 	}
 }
