@@ -1,0 +1,124 @@
+package main
+
+import (
+	"fmt"
+	"io"
+	"time"
+
+	"github.com/giaever-online-iot/home-assistant/internal/autoupdate"
+	"github.com/giaever-online-iot/home-assistant/internal/backup"
+	"github.com/giaever-online-iot/home-assistant/internal/config"
+	"github.com/giaever-online-iot/home-assistant/internal/docker"
+	"github.com/giaever-online-iot/home-assistant/internal/dockerargs"
+)
+
+type actor int
+
+const (
+	actorTick   actor = iota // the hourly tick or `auto-update run`: may take its time
+	actorDaemon              // the daemon's start: only makes the box safe, never health-checks
+)
+
+const interruptedMsg = "an earlier run was interrupted before the update; Home Assistant stays on %s, and the next check in the window tries again"
+
+// startIfStopped starts HA when it exists but is not running, so a
+// recovery health check never judges a container nobody started.
+func (u *updater) startIfStopped() {
+	if running, _ := u.cli.Running(dockerargs.ContainerName); !running {
+		_ = u.cli.Start(dockerargs.ContainerName)
+	}
+}
+
+// recover finishes an unfinished run (D13). The caller holds the lock and
+// has re-read the state under it; the phase is not idle. What it does
+// depends on the phase and on the HA container that exists now.
+func (u *updater) recover(a actor) outcome {
+	if u.st.Run == nil {
+		u.setPhase(autoupdate.PhaseIdle)
+		return outcome{autoupdate.ResultInterrupted, fmt.Sprintf("phase %q had no run record; cleared", u.st.Phase)}
+	}
+	rec := *u.st.Run
+	exists, _ := u.cli.Exists(dockerargs.ContainerName)
+	digest := ""
+	if exists {
+		digest = u.runningDigest()
+	}
+	step := autoupdate.RecoveryStep(u.st.Phase, exists, digest, rec)
+	u.progress("recovering an interrupted run: phase %s, Home Assistant %s → %s", u.st.Phase, describe(exists, digest), step)
+	switch step {
+	case autoupdate.StepInterrupted:
+		if a == actorDaemon {
+			return outcome{} // its reconcile starts the stopped HA; the tick cleans up
+		}
+		_ = u.cli.Run(backup.RemovePartialArgs(dockerargs.ImageRef(u.cfg), rec.Snapshot))
+		if rec.Unpinned {
+			u.repin()
+		}
+		u.setPhase(autoupdate.PhaseIdle)
+		return outcome{autoupdate.ResultInterrupted, fmt.Sprintf(interruptedMsg, rec.Old)}
+	case autoupdate.StepRepinIdle:
+		if rec.Unpinned {
+			u.repin() // before any reconcile: the spec hash then matches the old container (R1)
+		}
+		u.setPhase(autoupdate.PhaseIdle)
+		return outcome{autoupdate.ResultInterrupted, fmt.Sprintf(interruptedMsg, rec.Old)}
+	case autoupdate.StepCheckUpdate:
+		if a == actorDaemon {
+			return outcome{} // its reconcile starts it if stopped; the tick checks
+		}
+		u.startIfStopped()
+		u.setPhase(autoupdate.PhaseChecking)
+		return u.afterUpdateCheck()
+	case autoupdate.StepRollback:
+		o, ok := u.rollbackPath("recovering an interrupted run")
+		if !ok || a == actorDaemon {
+			return o
+		}
+		return u.afterRollbackCheck("recovered after an interruption")
+	case autoupdate.StepCheckRollback:
+		if a == actorDaemon {
+			return outcome{}
+		}
+		u.startIfStopped()
+		return u.afterRollbackCheck("recovered after an interruption")
+	}
+	return outcome{}
+}
+
+func describe(exists bool, digest string) string {
+	switch {
+	case !exists:
+		return "absent"
+	case digest == "":
+		return "without a digest"
+	}
+	return "on " + digest
+}
+
+// daemonRecover is the daemon's half of D13, run under the lock before its
+// start reconcile. It returns the config to reconcile with (possibly just
+// re-pinned) and whether HA's spec must skip the pull (D26): every daemon
+// reconcile during a non-idle phase does. It never health-checks.
+func daemonRecover(cli *docker.Client, cfg config.Config, sc snapctler, statePath string, out io.Writer) (config.Config, bool) {
+	if statePath == "" {
+		return cfg, false
+	}
+	st, err := autoupdate.Load(statePath)
+	if err != nil {
+		fmt.Fprintf(out, "warning: auto-update state: %v\n", err)
+		return cfg, false
+	}
+	if st.Idle() {
+		return cfg, false
+	}
+	u := &updater{
+		cli: cli, cfg: cfg, st: st, statePath: statePath, snapctl: sc, out: out, now: time.Now,
+		health: func(healthPurpose) autoupdate.Report {
+			panic("the daemon never health-checks (D13)")
+		},
+	}
+	if o := u.recover(actorDaemon); o.message != "" {
+		u.progress("daemon: %s", o.message)
+	}
+	return u.cfg, true
+}

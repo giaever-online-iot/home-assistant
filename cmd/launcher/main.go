@@ -19,6 +19,7 @@ import (
 	"github.com/giaever-online-iot/home-assistant/internal/config"
 	"github.com/giaever-online-iot/home-assistant/internal/docker"
 	"github.com/giaever-online-iot/home-assistant/internal/dockerargs"
+	"github.com/giaever-online-iot/home-assistant/internal/lock"
 	"github.com/giaever-online-iot/home-assistant/internal/reconcile"
 )
 
@@ -221,6 +222,10 @@ func run(cmd string) error {
 	if cmd == "prune-config" {
 		return runPruneConfig()
 	}
+	// The daemon takes the lock before it loads the config (D17).
+	if cmd == "daemon" {
+		return runDaemon()
+	}
 	cfg, err := loadConfig()
 	if err != nil {
 		return err
@@ -233,8 +238,6 @@ func run(cmd string) error {
 	requireDocker()
 	cli := docker.New(dockerBin())
 	switch cmd {
-	case "daemon":
-		return runDaemon(cli, cfg)
 	case "reconcile":
 		return applyReconcile(cli, cfg, false)
 	case "update":
@@ -294,6 +297,12 @@ func runValidate(cfg config.Config) error {
 // even attempted; per-container outcomes are otherwise returned in results
 // for the caller to interpret (CLI: join into one error; daemon: HA-only).
 func reconcileSet(cli *docker.Client, cfg config.Config, force bool) ([]reconcile.Result, error) {
+	return reconcileSetWith(cli, cfg, force, false)
+}
+
+// reconcileSetWith is reconcileSet with HA's NoPullIfPresent (W-18 D26):
+// the daemon sets it while an auto-update run is unfinished.
+func reconcileSetWith(cli *docker.Client, cfg config.Config, force, haNoPull bool) ([]reconcile.Result, error) {
 	warnings, err := cfg.Validate()
 	for _, w := range warnings {
 		fmt.Fprintln(os.Stderr, "warning:", w)
@@ -314,6 +323,7 @@ func reconcileSet(cli *docker.Client, cfg config.Config, force bool) ([]reconcil
 	for i := range specs {
 		if specs[i].Name == dockerargs.ContainerName {
 			specs[i].BeforeSwap = func() { preSwapIngress(cli, cfg, os.Stderr) }
+			specs[i].NoPullIfPresent = haNoPull
 		}
 	}
 	results := reconcile.Set(cli, specs, force)
@@ -410,34 +420,102 @@ func runRollback(cli *docker.Client, cfg config.Config) error {
 	return applyReconcile(cli, cfg, true)
 }
 
+// daemonDeps are the daemon's start steps, injectable so the order is
+// testable (W-18 T12).
+type daemonDeps struct {
+	acquire    func() (release func(), err error)
+	loadConfig func() (config.Config, error)
+	prepare    func(cfg config.Config) (config.Config, bool) // docker check + D13 recovery
+	reconcile  func(cfg config.Config, haNoPull bool) error
+	follow     func() error
+}
+
+// daemonSequence takes the lock (blocking) before it loads the config, so
+// it reconciles against a digest a rollback just pinned; it releases the
+// lock right after the start reconcile, before following logs for days
+// (D17).
+func daemonSequence(d daemonDeps) error {
+	release, err := d.acquire()
+	if err != nil {
+		return err
+	}
+	released := false
+	defer func() {
+		if !released {
+			release()
+		}
+	}()
+	cfg, err := d.loadConfig()
+	if err != nil {
+		return err
+	}
+	cfg, noPull := d.prepare(cfg)
+	if err := d.reconcile(cfg, noPull); err != nil {
+		return err
+	}
+	release()
+	released = true
+	return d.follow()
+}
+
 // runDaemon must not crash-loop over a broken add-on: only a fatal reconcile
 // error or HA's own container error is returned. Add-on-only failures are
 // logged and left for the next reconcile — a broken add-on image can never
 // block HA or stop log-following (systemd would otherwise flap the service).
-func runDaemon(cli *docker.Client, cfg config.Config) error {
+func runDaemon() error {
 	daemonStart := time.Now()
-	results, err := reconcileSet(cli, cfg, false)
-	if err != nil {
-		return err
+	var cli *docker.Client
+	return daemonSequence(daemonDeps{
+		acquire: func() (func(), error) {
+			l, err := lock.Acquire(lockPath(), "daemon", time.Now(), func(h lock.Holder) {
+				fmt.Fprintf(os.Stderr, "daemon: waiting for %s (running since %s) before reconciling\n", h, h.Since.Local().Format("15:04"))
+			})
+			return func() { l.Release() }, err
+		},
+		loadConfig: loadConfig,
+		prepare: func(cfg config.Config) (config.Config, bool) {
+			requireDocker()
+			cli = docker.New(dockerBin())
+			return daemonRecover(cli, cfg, execSnapctl{}, autoUpdateStatePath(), os.Stdout)
+		},
+		reconcile: func(cfg config.Config, haNoPull bool) error {
+			results, err := reconcileSetWith(cli, cfg, false, haNoPull)
+			if err != nil {
+				return err
+			}
+			if err := haResultErr(results); err != nil {
+				return err
+			}
+			for _, r := range results {
+				if r.Err != nil && r.Name != dockerargs.ContainerName {
+					fmt.Fprintf(os.Stderr, "warning: reconcile %s: %v — will retry on next reconcile\n", r.Name, r.Err)
+				}
+			}
+			return nil
+		},
+		follow: func() error {
+			cursor := logsCursorPath()
+			sigs := make(chan os.Signal, 1)
+			signal.Notify(sigs, syscall.SIGTERM, syscall.SIGINT)
+			go func() {
+				<-sigs
+				// First, before anything that can be slow or lose the exit race
+				// (D16; W-10 owns the rest of this handler and keeps this line first).
+				writeCursor(cursor, time.Now())
+				_ = cli.Stop(dockerargs.ContainerName)
+				os.Exit(0)
+			}()
+			return followHALogs(cli, cursor, daemonStart, time.Now)
+		},
+	})
+}
+
+// lockPath is $SNAP_COMMON/launcher.lock (D17), or "" outside a snap, where
+// commands run unlocked.
+func lockPath() string {
+	common := os.Getenv("SNAP_COMMON")
+	if common == "" {
+		return ""
 	}
-	if err := haResultErr(results); err != nil {
-		return err
-	}
-	for _, r := range results {
-		if r.Err != nil && r.Name != dockerargs.ContainerName {
-			fmt.Fprintf(os.Stderr, "warning: reconcile %s: %v — will retry on next reconcile\n", r.Name, r.Err)
-		}
-	}
-	cursor := logsCursorPath()
-	sigs := make(chan os.Signal, 1)
-	signal.Notify(sigs, syscall.SIGTERM, syscall.SIGINT)
-	go func() {
-		<-sigs
-		// First, before anything that can be slow or lose the exit race
-		// (D16; W-10 owns the rest of this handler and keeps this line first).
-		writeCursor(cursor, time.Now())
-		_ = cli.Stop(dockerargs.ContainerName)
-		os.Exit(0)
-	}()
-	return followHALogs(cli, cursor, daemonStart, time.Now)
+	return filepath.Join(common, "launcher.lock")
 }
