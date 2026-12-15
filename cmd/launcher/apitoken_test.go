@@ -180,6 +180,37 @@ func TestAPITokenCheck(t *testing.T) {
 	}
 }
 
+// F1: on a 401 or a 403 whose marker cannot be written, check keeps its
+// verdict and adds that the marker was not written. The marker target is a
+// non-empty directory, so the atomic rename fails even as root.
+func TestAPITokenCheckMarkerWriteFails(t *testing.T) {
+	for _, tc := range []struct {
+		o    haapi.Outcome
+		want string
+	}{
+		{haapi.Outcome{Kind: haapi.OutcomeUnauthorized, Status: 401}, "rejected (401)"},
+		{haapi.Outcome{Kind: haapi.OutcomeBanned, Status: 403}, "banned (403"},
+	} {
+		env, _ := tokenEnv(t, w15Token, &fakeHAClient{stateOut: tc.o})
+		if err := runAPIToken([]string{"set"}, env); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(filepath.Join(env.dir, "marker", "x"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := haapi.Mark(env.dir, haapi.MarkRejected, 401, env.now()); err == nil {
+			t.Fatal("haapi.Mark succeeded onto a non-empty directory; the setup does not fail the write")
+		}
+		err := runAPIToken([]string{"check"}, env)
+		if err == nil || !strings.Contains(err.Error(), tc.want) || !strings.Contains(err.Error(), "the marker could not be written") {
+			t.Errorf("%v: err = %v, want %q and the marker-write failure", tc.o.Kind, err, tc.want)
+		}
+		if err != nil && strings.Contains(err.Error(), w15Token) {
+			t.Errorf("%v: the error carries the token: %v", tc.o.Kind, err)
+		}
+	}
+}
+
 // T7: the dispatch reaches runAPIToken before loadConfig and requireDocker,
 // so it runs with a broken snap config and no docker (requireDocker would
 // os.Exit).

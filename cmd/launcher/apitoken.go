@@ -167,13 +167,19 @@ func apiTokenCheck(env apiTokenEnv) error {
 		fmt.Fprintf(env.stdout, "valid (state %s; admin rights not checked: the first reload proves them)\n", state)
 		return nil
 	case haapi.OutcomeUnauthorized:
-		_ = markFor(env.dir, o, env.now())
-		return errors.New("rejected (401)")
+		return withMarkErr(errors.New("rejected (401)"), markFor(env.dir, o, env.now()))
 	case haapi.OutcomeBanned:
-		_ = markFor(env.dir, o, env.now())
-		return errors.New("banned (403: this address is in /config/ip_bans.yaml)")
+		return withMarkErr(errors.New("banned (403: this address is in /config/ip_bans.yaml)"), markFor(env.dir, o, env.now()))
 	case haapi.OutcomeUnreachable:
 		return fmt.Errorf("unreachable (%s)", o.Detail)
 	}
 	return fmt.Errorf("unreachable (%s)", o.String())
+}
+
+// withMarkErr keeps check's verdict and adds that the marker was not written.
+func withMarkErr(verdict, markErr error) error {
+	if markErr == nil {
+		return verdict
+	}
+	return errors.Join(verdict, fmt.Errorf("the marker could not be written: %w", markErr))
 }
