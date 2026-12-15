@@ -30,9 +30,17 @@ type fakeInspector struct {
 	log        string
 	logsSince  []time.Time
 	logsReader func(name string, since time.Time) (string, error)
+	// stateErr fails every ContainerState call after the first stateOK.
+	stateErr   error
+	stateOK    int
+	stateCalls int
 }
 
 func (f *fakeInspector) ContainerState(string) (docker.ContainerState, error) {
+	f.stateCalls++
+	if f.stateErr != nil && f.stateCalls > f.stateOK {
+		return docker.ContainerState{}, f.stateErr
+	}
 	s := docker.ContainerState{Running: f.running, Restarting: f.restarting, StartedAt: started}
 	if !f.restartAt.IsZero() && !f.clk.now.Before(f.restartAt) {
 		s.StartedAt = f.restartAt
@@ -243,5 +251,55 @@ func TestCheckHealthSecondProbeFails(t *testing.T) {
 	r := CheckHealth(&fakeInspector{clk: clk, running: true, log: haLine}, probe, clk, "homeassistant", DefaultLimits)
 	if r.Healthy || !strings.Contains(r.Reason, "stopped answering 200 after the settle") {
 		t.Errorf("CheckHealth = %+v, want unhealthy after the settle", r)
+	}
+}
+
+// W-18 review 1 (D10, D13): a docker error while checking is "cannot tell",
+// carried as DockerErr; a probe that gets no 200 is ordinary unhealthy.
+func TestCheckHealthDockerErrors(t *testing.T) {
+	errDocker := errors.New("Cannot connect to the Docker daemon")
+	cases := []struct {
+		name      string
+		setup     func(ins *fakeInspector)
+		probe     func(clk *fakeClock) Probe
+		dockerErr bool
+	}{
+		{"inspect fails at once", func(ins *fakeInspector) { ins.stateErr = errDocker },
+			func(clk *fakeClock) Probe { return okAfter(clk, 0) }, true},
+		{"inspect fails during the settle", func(ins *fakeInspector) { ins.stateErr, ins.stateOK = errDocker, 3 },
+			func(clk *fakeClock) Probe { return okAfter(clk, 0) }, true},
+		{"the log cannot be read", func(ins *fakeInspector) {
+			ins.logsReader = func(string, time.Time) (string, error) { return "", errDocker }
+		}, func(clk *fakeClock) Probe { return okAfter(clk, 0) }, true},
+		{"never 200 (connection refused)", func(*fakeInspector) {},
+			func(clk *fakeClock) Probe { return okAfter(clk, time.Hour) }, false},
+		{"refused after the settle", func(*fakeInspector) {}, func(clk *fakeClock) Probe {
+			n := 0
+			return func(string) (int, error) {
+				if n++; n == 1 {
+					return 200, nil
+				}
+				return 0, errors.New("connection refused")
+			}
+		}, false},
+	}
+	for _, tc := range cases {
+		clk := &fakeClock{now: started}
+		ins := &fakeInspector{clk: clk, running: true, log: haLine}
+		tc.setup(ins)
+		r := CheckHealth(ins, tc.probe(clk), clk, "homeassistant", DefaultLimits)
+		if r.Healthy {
+			t.Errorf("%s: %+v, want not healthy", tc.name, r)
+			continue
+		}
+		if tc.dockerErr && !errors.Is(r.DockerErr, errDocker) {
+			t.Errorf("%s: DockerErr %v, want %v (reason %q)", tc.name, r.DockerErr, errDocker, r.Reason)
+		}
+		if !tc.dockerErr && r.DockerErr != nil {
+			t.Errorf("%s: DockerErr %v, want nil: a probe failure is unhealthy", tc.name, r.DockerErr)
+		}
+		if r.Reason == "" {
+			t.Errorf("%s: no reason", tc.name)
+		}
 	}
 }

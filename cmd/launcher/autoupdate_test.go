@@ -546,3 +546,131 @@ func TestPhasesAreOnDiskAtTheirSteps(t *testing.T) {
 		t.Errorf("on disk at the stop %q, at HA's run %q; want stopped, recreating", seen["stop"], seen["run"])
 	}
 }
+
+const keyStateHA = "inspect -f {{.State.Running}} {{.State.Restarting}} {{.State.StartedAt}} homeassistant"
+
+type stepClock struct{ now time.Time }
+
+func (c *stepClock) Now() time.Time        { return c.now }
+func (c *stepClock) Sleep(d time.Duration) { c.now = c.now.Add(d) }
+
+// useRealHealth runs the real D10 check over the fake docker for purpose
+// real (a 200 at once, a fake clock), leaving its "<health …>" marker; the
+// other purpose answers as newTestUpdater's does.
+func useRealHealth(u *updater, f *fakeRunner, real healthPurpose) {
+	fake := u.health
+	u.health = func(p healthPurpose) autoupdate.Report {
+		if p != real {
+			return fake(p)
+		}
+		f.calls = append(f.calls, map[healthPurpose]string{healthUpdate: "<health update>", healthRollback: "<health rollback>"}[p])
+		probe := func(string) (int, error) { return 200, nil }
+		return autoupdate.CheckHealth(u.cli, probe, &stepClock{now: auNow}, "homeassistant", autoupdate.DefaultLimits)
+	}
+}
+
+// dockerBack makes HA's state inspect answer again: running since auNow.
+func dockerBack(f *fakeRunner) {
+	delete(f.errs, keyStateHA)
+	f.outputs[keyStateHA] = "true false " + auNow.Format(time.RFC3339Nano)
+}
+
+// noneAfter fails the test for any call starting with one of prefixes
+// after the call at index i.
+func noneAfter(t *testing.T, calls []string, i int, prefixes ...string) {
+	t.Helper()
+	if i < 0 {
+		t.Fatalf("anchor call missing; calls:\n%s", strings.Join(calls, "\n"))
+	}
+	for _, p := range prefixes {
+		if j := indexOfCall(calls[i+1:], p); j >= 0 {
+			t.Errorf("%q after %q; calls:\n%s", calls[i+1+j], calls[i], strings.Join(calls, "\n"))
+		}
+	}
+}
+
+// W-18 review 1 (D10, D13; controller ruling b): a docker error during the
+// post-update health check is "cannot tell", not unhealthy: transient, no
+// rollback, nothing bad, phase checking kept for the next tick, whose
+// recovery checks again.
+func TestHealthDockerErrorAfterTheUpdateIsTransient(t *testing.T) {
+	for _, path := range []string{"update", "recovery"} {
+		t.Run(path, func(t *testing.T) {
+			f := auBox("sha256:new")
+			st := autoupdate.State{}
+			if path == "recovery" {
+				haIs(f, "candidate")
+				st = inPhase(autoupdate.PhaseChecking, recRun)
+			}
+			u, _ := newTestUpdater(t, f, `{}`, st, allHealthy)
+			if err := autoupdate.Save(u.statePath, st); err != nil { // recovery's phase is on disk
+				t.Fatal(err)
+			}
+			useRealHealth(u, f, healthUpdate)
+			f.errs[keyStateHA] = errDockerDown
+			var got outcome
+			if path == "update" {
+				got = u.check()
+			} else {
+				got = u.recover(actorTick)
+			}
+			if got.result != autoupdate.ResultTransient || !strings.Contains(got.message, "cannot check Home Assistant's health") || !strings.Contains(got.message, "Cannot connect to the Docker daemon") {
+				t.Fatalf("result %v %q, want transient \"cannot check Home Assistant's health (…Cannot connect…)\"", got.result, got.message)
+			}
+			noneAfter(t, f.calls, indexOfCall(f.calls, "<health update>"),
+				keyRemoveHA, "run --rm", prefixRunHA, "<snapctl", "<health rollback>", keyImagesHA, "image rm ")
+			saved, _ := autoupdate.Load(u.statePath)
+			if u.st.Phase != autoupdate.PhaseChecking || saved.Phase != autoupdate.PhaseChecking || saved.Run == nil ||
+				u.st.Bad != nil || saved.Bad != nil || u.st.Suspended || saved.Suspended || u.st.Previous != "" {
+				t.Errorf("state %+v, saved %+v; want phase checking with the run, no bad, not suspended", u.st, saved)
+			}
+			dockerBack(f)
+			if again := u.recover(actorTick); again.result != autoupdate.ResultUpdated || u.st.Bad != nil {
+				t.Errorf("the next tick's recovery: %v %q, bad %+v; want updated", again.result, again.message, u.st.Bad)
+			}
+		})
+	}
+}
+
+// W-18 review 1 (D10, D13, D15; controller ruling b): a docker error
+// during the post-rollback check neither records the candidate as bad nor
+// suspends: transient, phase rollback-checking kept; the next tick's
+// check then records bad as before.
+func TestHealthDockerErrorAfterTheRollbackIsTransient(t *testing.T) {
+	for _, path := range []string{"update", "recovery"} {
+		t.Run(path, func(t *testing.T) {
+			f := auBox("sha256:new")
+			st := autoupdate.State{}
+			if path == "recovery" {
+				st = inPhase(autoupdate.PhaseRollbackChecking, recRun)
+			}
+			u, _ := newTestUpdater(t, f, `{}`, st, nil)              // the candidate is unhealthy
+			if err := autoupdate.Save(u.statePath, st); err != nil { // recovery's phase is on disk
+				t.Fatal(err)
+			}
+			useRealHealth(u, f, healthRollback)
+			f.errs[keyStateHA] = errDockerDown
+			var got outcome
+			if path == "update" {
+				got = u.check()
+			} else {
+				got = u.recover(actorTick)
+			}
+			if got.result != autoupdate.ResultTransient || !strings.Contains(got.message, "cannot check Home Assistant's health") || !strings.Contains(got.message, "Cannot connect to the Docker daemon") {
+				t.Fatalf("result %v %q, want transient \"cannot check Home Assistant's health (…Cannot connect…)\"", got.result, got.message)
+			}
+			noneAfter(t, f.calls, indexOfCall(f.calls, "<health rollback>"),
+				keyRemoveHA, "run --rm", prefixRunHA, "<snapctl", keyImagesHA, "image rm ")
+			saved, _ := autoupdate.Load(u.statePath)
+			if u.st.Phase != autoupdate.PhaseRollbackChecking || saved.Phase != autoupdate.PhaseRollbackChecking || saved.Run == nil ||
+				u.st.Bad != nil || saved.Bad != nil || u.st.Suspended || saved.Suspended || u.st.Previous != "" || saved.Previous != "" {
+				t.Errorf("state %+v, saved %+v; want phase rollback-checking with the run, no bad, not suspended", u.st, saved)
+			}
+			dockerBack(f)
+			again := u.recover(actorTick)
+			if again.result != autoupdate.ResultRolledBack || u.st.Bad == nil || u.st.Bad.Digest != "sha256:new" || u.st.Previous != "sha256:old" || !u.st.Idle() {
+				t.Errorf("the next tick's recovery: %v %q, state %+v; want rolled-back, bad sha256:new, previous sha256:old", again.result, again.message, u.st)
+			}
+		})
+	}
+}

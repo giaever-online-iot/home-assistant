@@ -49,11 +49,15 @@ var DefaultLimits = Limits{FirstOK: 15 * time.Minute, Settle: 120 * time.Second,
 
 // Report is a health check's outcome. Records counts HA log records read
 // (S5: proof the reader gets HA's stderr); Took is start → first 200.
+// DockerErr is set when docker itself failed (inspecting the container or
+// reading its log): the health is then unknown, not unhealthy (D10, D13).
+// A probe that gets no 200 is never a docker error: HA is not up.
 type Report struct {
-	Healthy bool
-	Reason  string
-	Records int
-	Took    time.Duration
+	Healthy   bool
+	Reason    string
+	Records   int
+	Took      time.Duration
+	DockerErr error
 }
 
 func probeClient(insecure bool) *http.Client {
@@ -123,20 +127,26 @@ func unhealthy(format string, a ...any) Report {
 	return Report{Reason: fmt.Sprintf(format, a...)}
 }
 
+// dockerFailed is "cannot tell" (D10, D13): the caller retries, never rolls
+// back on it.
+func dockerFailed(err error, format string, a ...any) Report {
+	return Report{Reason: fmt.Sprintf(format, a...), DockerErr: err}
+}
+
 // CheckHealth is D10: running and not restarting; a 200 within FirstOK of
 // the container's start; Settle with the same StartedAt, ending in a second
 // 200; no recovery-mode line in the log since the start.
 func CheckHealth(ins Inspector, probe Probe, clk Clock, name string, lim Limits) Report {
 	st, err := ins.ContainerState(name)
 	if err != nil {
-		return unhealthy("cannot inspect %s: %v", name, err)
+		return dockerFailed(err, "cannot inspect %s: %v", name, err)
 	}
 	start := st.StartedAt
 	alive := func() (Report, bool) {
 		s, err := ins.ContainerState(name)
 		switch {
 		case err != nil:
-			return unhealthy("cannot inspect %s: %v", name, err), false
+			return dockerFailed(err, "cannot inspect %s: %v", name, err), false
 		case !s.Running || s.Restarting:
 			return unhealthy("Home Assistant is not running (running=%t, restarting=%t)", s.Running, s.Restarting), false
 		case !s.StartedAt.Equal(start):
@@ -169,7 +179,7 @@ func CheckHealth(ins Inspector, probe Probe, clk Clock, name string, lim Limits)
 	}
 	log, err := ins.LogsSince(name, start)
 	if err != nil {
-		return unhealthy("cannot read the log: %v", err)
+		return dockerFailed(err, "cannot read the log: %v", err)
 	}
 	records, rec := ScanLog(log)
 	if rec != "" {

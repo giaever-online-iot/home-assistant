@@ -229,10 +229,15 @@ func (u *updater) update(old, candidate string, unpin bool) outcome {
 	return u.afterUpdateCheck()
 }
 
-// afterUpdateCheck health-checks the candidate: success, or rollback.
+// afterUpdateCheck health-checks the candidate: success, or rollback. A
+// docker error is "cannot tell": phase checking stays saved and the next
+// tick's recovery checks again (D10, D13; controller ruling b).
 func (u *updater) afterUpdateCheck() outcome {
 	u.progress("health check (up to 15 min to the first 200, then a 2 min settle)")
 	rep := u.checkHealth(healthUpdate)
+	if rep.DockerErr != nil {
+		return healthUnknown(rep)
+	}
 	if !rep.Healthy {
 		return u.rollback(rep.Reason)
 	}
@@ -371,11 +376,22 @@ type rollbackFailure struct {
 	removed bool
 }
 
+// healthUnknown is the transient for a health check that docker could not
+// finish: no rollback, no bad, no suspend; the saved phase stays.
+func healthUnknown(rep autoupdate.Report) outcome {
+	return outcome{autoupdate.ResultTransient, fmt.Sprintf("cannot check Home Assistant's health (%s); the check is retried by the next tick", rep.Reason)}
+}
+
 // afterRollbackCheck is the post-rollback health check (never simulated):
-// rolled back, or suspended (D15) with no further docker call.
+// rolled back, or suspended (D15) with no further docker call. A docker
+// error leaves phase rollback-checking and bad untouched (controller
+// ruling b).
 func (u *updater) afterRollbackCheck(reason string) outcome {
 	rec := *u.st.Run
 	rep := u.checkHealth(healthRollback)
+	if rep.DockerErr != nil {
+		return healthUnknown(rep)
+	}
 	u.st.Bad = &autoupdate.BadDigest{Digest: rec.Candidate, At: u.now()}
 	u.st.Previous = rec.Old
 	if !rep.Healthy {
