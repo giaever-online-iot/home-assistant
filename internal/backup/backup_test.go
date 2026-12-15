@@ -151,5 +151,9 @@ func TestConfigHelpersCarryTheLabel(t *testing.T) {
 		if !strings.Contains(join(args), "--label "+HelperLabel+" ") {
 			t.Errorf("%s args carry no --label %s: %s", name, HelperLabel, join(args))
 		}
+		// W-18 F8: one fixed name, so docker refuses a second helper.
+		if HelperName != "home-assistant-config-helper" || !strings.Contains(join(args), "--name "+HelperName+" ") {
+			t.Errorf("%s args carry no --name %s: %s", name, HelperName, join(args))
+		}
 	}
 }

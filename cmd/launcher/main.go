@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 	"time"
@@ -393,7 +394,11 @@ func applyReconcile(cli *docker.Client, cfg config.Config, force bool) error {
 func snapshot(cli *docker.Client, cfg config.Config, prefix string) (string, error) {
 	digest, _ := cli.ContainerRepoDigest(dockerargs.ContainerName, cfg.ImageRegistry) // best-effort
 	name := prefix + "-" + time.Now().Format("20060102-150405")
-	return name, snapshotAs(cli, cfg, name, digest)
+	err := snapshotAs(cli, cfg, name, digest)
+	if errors.Is(err, errHelperBusy) { // the manual backup and update
+		err = fmt.Errorf("%w; run the command again", err)
+	}
+	return name, err
 }
 
 // snapshotAs writes snapshot name recording digest; on failure it deletes
@@ -407,12 +412,21 @@ func snapshotAsTo(cli *docker.Client, cfg config.Config, name, digest string, lo
 		return fmt.Errorf("snapshot: %w", err)
 	}
 	image := dockerargs.ImageRef(cfg)
-	if err := cli.Run(backup.SnapshotArgs(dockerargs.ConfigSource(cfg), image, name, digest)); err != nil {
+	if err := runHelper(cli, backup.SnapshotArgs(dockerargs.ConfigSource(cfg), image, name, digest)); err != nil {
+		if errors.Is(err, errHelperBusy) {
+			return fmt.Errorf("snapshot: %w", err) // ours never ran: no partials of ours
+		}
 		_ = cli.Run(backup.RemovePartialArgs(image, name))
 		return fmt.Errorf("snapshot: %w", err)
 	}
 	return nil
 }
+
+// errHelperBusy marks a helper run that failed while a container of the
+// helper's fixed name exists: a leftover whose launcher was killed after
+// exec'ing docker run (W-18 F8). It is "cannot tell", never a failure of
+// the snapshot or restore itself.
+var errHelperBusy = errors.New("leftover backup helper " + backup.HelperName + " exists (a killed launcher's); it is removed on the next try")
 
 // clearHelpers force-removes leftover snapshot/restore helpers (W-18 F5).
 // Every command that starts one holds the lock, so a helper found under
@@ -426,6 +440,14 @@ func clearHelpers(cli *docker.Client, log io.Writer) error {
 	if err != nil {
 		return fmt.Errorf("listing leftover backup helpers: %w", err)
 	}
+	// And by the fixed name (F8), once.
+	named, err := cli.Exists(backup.HelperName)
+	if err != nil {
+		return fmt.Errorf("listing leftover backup helpers: %w", err)
+	}
+	if named && !slices.Contains(names, backup.HelperName) {
+		names = append(names, backup.HelperName)
+	}
 	for _, n := range names {
 		if err := cli.Remove(n); err != nil {
 			return fmt.Errorf("removing leftover backup helper %s: %w", n, err)
@@ -435,6 +457,21 @@ func clearHelpers(cli *docker.Client, log io.Writer) error {
 		fmt.Fprintf(log, "removed %d leftover backup helper container(s) (%s) before starting a new one\n", len(names), strings.Join(names, ", "))
 	}
 	return nil
+}
+
+// runHelper runs a snapshot or restore helper. When it fails while a
+// container of the helper's fixed name exists, docker refused ours by name:
+// a killed launcher's orphaned docker CLI created its helper after the
+// clear (W-18 F8). Ours ran --rm, so that container is never ours.
+func runHelper(cli *docker.Client, args []string) error {
+	err := cli.Run(args)
+	if err == nil {
+		return nil
+	}
+	if exists, xerr := cli.Exists(backup.HelperName); xerr == nil && exists {
+		return fmt.Errorf("%w (%v)", errHelperBusy, err)
+	}
+	return err
 }
 
 // forgetRun ends an unfinished auto-update run. A manual update or
@@ -508,7 +545,10 @@ func runRollback(cli *docker.Client, cfg config.Config, sc snapctler, statePath 
 	if err := cli.Remove(dockerargs.ContainerName); err != nil {
 		return err
 	}
-	if err := cli.Run(backup.RestoreArgs(dockerargs.ConfigSource(cfg), image, name)); err != nil {
+	if err := runHelper(cli, backup.RestoreArgs(dockerargs.ConfigSource(cfg), image, name)); err != nil {
+		if errors.Is(err, errHelperBusy) {
+			return fmt.Errorf("%w; run the command again", err)
+		}
 		return err
 	}
 	if digest != "" {

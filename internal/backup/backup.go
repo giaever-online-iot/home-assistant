@@ -14,6 +14,12 @@ const BackupsVolume = "homeassistant-backups"
 // found under the lock is a leftover of a killed launcher.
 const HelperLabel = "io.giaever.home-assistant.helper=config"
 
+// HelperName is the one fixed name of every helper that writes /config or
+// a snapshot (W-18 F8): docker refuses a second container of that name, so
+// a docker CLI orphaned by a killed launcher can never create a helper
+// beside a newer one. Snapshot and restore share it, so they never coexist.
+const HelperName = "home-assistant-config-helper"
+
 // SnapshotArgs builds `docker run --rm` args that tar /config into the backups
 // volume as <name>.tar.gz and write the image digest to <name>.image. Both
 // are written as .partial first and renamed when complete, the .tar.gz last,
@@ -30,6 +36,7 @@ func SnapshotArgs(source, image, name, digest string) []string {
 		"-v", source + ":/config:ro",
 		"-v", BackupsVolume + ":/backups",
 		"--label", HelperLabel,
+		"--name", HelperName,
 		"--entrypoint", "sh",
 		image, "-c", script,
 	}
@@ -56,6 +63,7 @@ func RestoreArgs(source, image, name string) []string {
 		"-v", source + ":/config",
 		"-v", BackupsVolume + ":/backups",
 		"--label", HelperLabel,
+		"--name", HelperName,
 		"--entrypoint", "sh",
 		image, "-c", script,
 	}

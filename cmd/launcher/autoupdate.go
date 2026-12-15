@@ -352,7 +352,7 @@ func (u *updater) rollbackPath(reason string) (outcome, bool) {
 		}
 	}
 	oldImage := u.cfg.ImageRegistry + "@" + rec.Old
-	if err := u.cli.Run(backup.RestoreArgs(dockerargs.ConfigSource(u.cfg), oldImage, rec.Snapshot)); err != nil {
+	if err := runHelper(u.cli, backup.RestoreArgs(dockerargs.ConfigSource(u.cfg), oldImage, rec.Snapshot)); err != nil {
 		return u.rollbackFailed("restoring "+rec.Snapshot, err, true), false
 	}
 	if _, err := u.recreateHA(false); err != nil {
