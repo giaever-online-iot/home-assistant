@@ -1,0 +1,397 @@
+package main
+
+import (
+	"bytes"
+	"errors"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/giaever-online-iot/home-assistant/internal/autoupdate"
+	"github.com/giaever-online-iot/home-assistant/internal/backup"
+	"github.com/giaever-online-iot/home-assistant/internal/docker"
+)
+
+const (
+	keyPullStable = "pull " + haRegistry + ":stable"
+	keyStopHA     = "stop -t 120 homeassistant"
+	keyImagesHA   = "images --digests --no-trunc --format {{.ID}} {{.Digest}} " + haRegistry
+	snapName      = "auto-update-20261215-031500"
+)
+
+var auNow = time.Date(2026, 12, 15, 3, 15, 0, 0, time.UTC)
+
+// fakeSnapctl records snapctl set/unset as "<snapctl …>" markers in the
+// docker fake's call list, so tests can order them against docker calls.
+type fakeSnapctl struct{ f *fakeRunner }
+
+func (s fakeSnapctl) Set(k, v string) error {
+	s.f.calls = append(s.f.calls, "<snapctl set "+k+"="+v+">")
+	return nil
+}
+func (s fakeSnapctl) Unset(k string) error {
+	s.f.calls = append(s.f.calls, "<snapctl unset "+k+">")
+	return nil
+}
+
+// auBox is a host with HA running image sha256:old while
+// registry:stable now points at newDigest. Creating HA from a reference
+// makes the container report that reference's digest and the run's spec
+// hash; rm makes it absent.
+func auBox(newDigest string) *fakeRunner {
+	f := &fakeRunner{
+		outputs: map[string]string{
+			keyExistsHA:                            "homeassistant",
+			keyHashHA:                              "stale",
+			keyHAImageID:                           "sha256:img-old",
+			keyRepoDigests("sha256:img-old"):       haRegistry + "@sha256:old",
+			keyRepoDigests("sha256:img-cand"):      haRegistry + "@" + newDigest,
+			keyRepoDigests(haRegistry + ":stable"): haRegistry + "@" + newDigest,
+			keyImagesHA:                            "sha256:img-old sha256:old\nsha256:img-cand " + newDigest + "\nsha256:img-ancient sha256:ancient",
+		},
+		errs:   map[string]error{},
+		checks: map[string]bool{},
+	}
+	f.hook = func(f *fakeRunner, call string) {
+		switch {
+		case call == keyRemoveHA:
+			f.outputs[keyExistsHA] = ""
+			f.errs[keyHAImageID] = errors.New("No such object: homeassistant")
+		case strings.HasPrefix(call, prefixRunHA):
+			f.outputs[keyExistsHA] = "homeassistant"
+			delete(f.errs, keyHAImageID)
+			if _, rest, ok := strings.Cut(call, "spec-hash="); ok {
+				f.outputs[keyHashHA], _, _ = strings.Cut(rest, " ")
+			}
+			if strings.HasSuffix(call, ":stable") {
+				f.outputs[keyHAImageID] = "sha256:img-cand"
+			} else {
+				f.outputs[keyHAImageID] = "sha256:img-old"
+			}
+		}
+	}
+	return f
+}
+
+// newTestUpdater wires an updater to the fake; precheck and the health
+// checks leave markers in the call list and answer from healthy.
+func newTestUpdater(t *testing.T, f *fakeRunner, cfgJSON string, st autoupdate.State, healthy map[healthPurpose]bool) (*updater, *bytes.Buffer) {
+	t.Helper()
+	var out bytes.Buffer
+	u := &updater{
+		cli: docker.NewWithRunner(f), cfg: mustParse(t, cfgJSON), st: st,
+		statePath: filepath.Join(t.TempDir(), "state.json"),
+		snapctl:   fakeSnapctl{f}, out: &out, now: func() time.Time { return auNow },
+		precheck: func() bool { f.calls = append(f.calls, "<precheck>"); return true },
+		health: func(p healthPurpose) autoupdate.Report {
+			name := map[healthPurpose]string{healthUpdate: "update", healthRollback: "rollback"}[p]
+			f.calls = append(f.calls, "<health "+name+">")
+			if healthy[p] {
+				return autoupdate.Report{Healthy: true, Records: 7, Took: 42 * time.Second}
+			}
+			return autoupdate.Report{Reason: "no 200 from /manifest.json within 15m0s of the start"}
+		},
+	}
+	return u, &out
+}
+
+var allHealthy = map[healthPurpose]bool{healthUpdate: true, healthRollback: true}
+
+// lastIndexOfCall is the last call starting with prefix, or -1.
+func lastIndexOfCall(calls []string, prefix string) int {
+	for i := len(calls) - 1; i >= 0; i-- {
+		if strings.HasPrefix(calls[i], prefix) {
+			return i
+		}
+	}
+	return -1
+}
+
+// inOrder fails the test unless each prefix first appears after the one
+// before it.
+func inOrder(t *testing.T, calls []string, prefixes ...string) {
+	t.Helper()
+	last := -1
+	for _, p := range prefixes {
+		i := indexOfCall(calls[last+1:], p)
+		if i < 0 {
+			t.Fatalf("%q missing after call %d; calls:\n%s", p, last, strings.Join(calls, "\n"))
+		}
+		last += 1 + i
+	}
+}
+
+const withAddon = `{"addons":{"nodered":{"image":"nodered/node-red:4","ports":{"ui":1880}}}}`
+
+// T6 (D12, D16): pull → pre-check → stop -t 120 → snapshot of the old
+// digest → rm → run from registry:stable, no pull after the stop, health;
+// no add-on is touched.
+func TestUpdateOrder(t *testing.T) {
+	f := auBox("sha256:new")
+	u, _ := newTestUpdater(t, f, withAddon, autoupdate.State{}, allHealthy)
+	got := u.check()
+	if got.result != autoupdate.ResultUpdated {
+		t.Fatalf("result %v %q, want updated; calls:\n%s", got.result, got.message, strings.Join(f.calls, "\n"))
+	}
+	inOrder(t, f.calls, keyPullStable, "<precheck>", keyStopHA, prefixSnap, keyRemoveHA, prefixRunHA, "<health update>")
+	if !strings.Contains(f.calls[indexOfCall(f.calls, prefixSnap)], `"sha256:old"`) {
+		t.Errorf("the snapshot does not record the old digest")
+	}
+	if run := f.calls[indexOfCall(f.calls, prefixRunHA)]; !strings.HasSuffix(run, haRegistry+":stable") {
+		t.Errorf("HA created from %q, want registry:stable", run)
+	}
+	stop := indexOfCall(f.calls, keyStopHA)
+	if i := indexOfCall(f.calls[stop:], "pull "); i >= 0 {
+		t.Errorf("a pull after the stop: %q", f.calls[stop+i])
+	}
+	for _, c := range f.calls {
+		if strings.Contains(c, "ha-addon") || strings.Contains(c, "nodered") {
+			t.Errorf("an add-on call: %q (D16)", c)
+		}
+	}
+	if u.st.Previous != "sha256:old" || !u.st.Idle() || u.st.AutoPin != "" {
+		t.Errorf("state %+v, want previous sha256:old, idle, no pin", u.st)
+	}
+}
+
+// T6a (D14): with our auto pin, image.digest is unset after the snapshot
+// and HA is created from registry:channel, not registry@pin.
+func TestUpdateUnpinsOurPin(t *testing.T) {
+	f := auBox("sha256:newer")
+	st := autoupdate.State{AutoPin: "sha256:old", Bad: &autoupdate.BadDigest{Digest: "sha256:bad", At: auNow}}
+	u, _ := newTestUpdater(t, f, `{"image":{"digest":"sha256:old"}}`, st, allHealthy)
+	if got := u.check(); got.result != autoupdate.ResultUpdated {
+		t.Fatalf("result %v %q, want updated", got.result, got.message)
+	}
+	inOrder(t, f.calls, keyPullStable, prefixSnap, "<snapctl unset image.digest>", keyRemoveHA, prefixRunHA)
+	if run := f.calls[indexOfCall(f.calls, prefixRunHA)]; !strings.HasSuffix(run, haRegistry+":stable") {
+		t.Errorf("HA created from %q, want registry:stable (M17)", run)
+	}
+}
+
+// T7 (D12, D25): a failed snapshot starts HA again, deletes the partials,
+// never removes HA, and is transient.
+func TestUpdateSnapshotFailure(t *testing.T) {
+	f := auBox("sha256:new")
+	f.streamErrs = map[string]error{prefixSnap: errors.New("no space left on device")}
+	u, _ := newTestUpdater(t, f, `{}`, autoupdate.State{}, allHealthy)
+	got := u.check()
+	if got.result != autoupdate.ResultTransient {
+		t.Fatalf("result %v, want transient", got.result)
+	}
+	inOrder(t, f.calls, keyStopHA, prefixSnap, strings.Join(backup.RemovePartialArgs(haRegistry+":stable", snapName), " "), keyStartHA)
+	if f.count(keyRemoveHA) != 0 {
+		t.Errorf("HA was removed after a failed snapshot")
+	}
+	if !u.st.Idle() {
+		t.Errorf("phase %q, want idle", u.st.Phase)
+	}
+}
+
+// T7a (D12): a recreate failure before the rm starts HA and re-pins; one
+// after the rm, or a wrong digest after the recreate, rolls back.
+func TestUpdateRecreateFailures(t *testing.T) {
+	pinned := autoupdate.State{AutoPin: "sha256:old"}
+	t.Run("before rm", func(t *testing.T) {
+		f := auBox("sha256:new")
+		f.errs[keyHashHA] = errors.New("inspect failed")
+		u, _ := newTestUpdater(t, f, `{"image":{"digest":"sha256:old"}}`, pinned, allHealthy)
+		if got := u.check(); got.result != autoupdate.ResultTransient {
+			t.Fatalf("result %v %q, want transient", got.result, got.message)
+		}
+		inOrder(t, f.calls, "<snapctl unset image.digest>", keyStartHA, "<snapctl set image.digest=sha256:old>")
+		if f.count(keyRemoveHA) != 0 || u.cfg.ImageDigest != "sha256:old" {
+			t.Errorf("rm calls %d, cfg digest %q; want no rm and the pin back", f.count(keyRemoveHA), u.cfg.ImageDigest)
+		}
+	})
+	t.Run("run fails after rm", func(t *testing.T) {
+		f := auBox("sha256:new")
+		f.failOnce = map[string]error{prefixRunHA: errors.New("port in use")}
+		u, _ := newTestUpdater(t, f, `{}`, autoupdate.State{}, allHealthy)
+		if got := u.check(); got.result != autoupdate.ResultRolledBack {
+			t.Fatalf("result %v %q, want rolled back", got.result, got.message)
+		}
+	})
+	t.Run("wrong digest after recreate", func(t *testing.T) {
+		f := auBox("sha256:new")
+		f.outputs[keyRepoDigests("sha256:img-cand")] = haRegistry + "@sha256:other"
+		u, _ := newTestUpdater(t, f, `{}`, autoupdate.State{}, allHealthy)
+		if got := u.check(); got.result != autoupdate.ResultRolledBack {
+			t.Fatalf("result %v %q, want rolled back", got.result, got.message)
+		}
+		if n := strings.Count(strings.Join(f.calls, "\n"), "<health update>"); n != 0 {
+			t.Errorf("the wrong image was health-checked")
+		}
+	})
+}
+
+// T8 (D14, D26): unhealthy → pin before rm, restore this run's snapshot
+// (not the newest), create from registry@old with no pull; bad recorded.
+func TestUnhealthyRollsBack(t *testing.T) {
+	f := auBox("sha256:new")
+	f.outputs[strings.Join(backup.ListArgs(haRegistry+"@sha256:old"), " ")] = snapName + ".tar.gz\nmanual-20261215-040000.tar.gz\n"
+	u, _ := newTestUpdater(t, f, `{}`, autoupdate.State{}, map[healthPurpose]bool{healthRollback: true})
+	got := u.check()
+	if got.result != autoupdate.ResultRolledBack {
+		t.Fatalf("result %v %q, want rolled back", got.result, got.message)
+	}
+	pin := indexOfCall(f.calls, "<snapctl set image.digest=sha256:old>")
+	rm := lastIndexOfCall(f.calls, keyRemoveHA)
+	if pin < 0 || pin > rm {
+		t.Errorf("pin at %d, last rm at %d: the pin must come first (M16)", pin, rm)
+	}
+	restore := strings.Join(backup.RestoreArgs("homeassistant-config", haRegistry+"@sha256:old", snapName), " ")
+	inOrder(t, f.calls, "<health update>", "<snapctl set image.digest=sha256:old>", restore, prefixRunHA, "<health rollback>")
+	if run := f.calls[lastIndexOfCall(f.calls, prefixRunHA)]; !strings.HasSuffix(run, haRegistry+"@sha256:old") {
+		t.Errorf("rollback created HA from %q, want registry@sha256:old", run)
+	}
+	stop := indexOfCall(f.calls, keyStopHA)
+	if i := indexOfCall(f.calls[stop:], "pull "); i >= 0 {
+		t.Errorf("a pull during the rollback: %q", f.calls[stop+i])
+	}
+	if u.st.AutoPin != "sha256:old" || u.st.Bad == nil || u.st.Bad.Digest != "sha256:new" || !u.st.Idle() {
+		t.Errorf("state %+v, want autoPin old, bad new, idle", u.st)
+	}
+}
+
+// phaseAtLine records the saved phase when a progress line containing
+// marker is written.
+type phaseAtLine struct {
+	marker, path string
+	seen         autoupdate.Phase
+	hit          bool
+}
+
+func (w *phaseAtLine) Write(p []byte) (int, error) {
+	if !w.hit && bytes.Contains(p, []byte(w.marker)) {
+		st, _ := autoupdate.Load(w.path)
+		w.seen, w.hit = st.Phase, true
+	}
+	return len(p), nil
+}
+
+// D13, device step S24: "rolling back to" is printed only once phase
+// rolling-back is saved, so stopping the run on that line leaves a state
+// recovery rolls back from.
+func TestRollbackLineFollowsTheSavedPhase(t *testing.T) {
+	f := auBox("sha256:new")
+	u, _ := newTestUpdater(t, f, `{}`, autoupdate.State{}, map[healthPurpose]bool{healthRollback: true})
+	w := &phaseAtLine{marker: "rolling back to", path: u.statePath}
+	u.out = w
+	u.check()
+	if !w.hit || w.seen != autoupdate.PhaseRollingBack {
+		t.Errorf("at the \"rolling back to\" line the saved phase is %q (printed %v), want rolling-back", w.seen, w.hit)
+	}
+}
+
+// T9 (D15): an unhealthy rollback suspends, with no docker call after it.
+func TestUnhealthyRollbackSuspends(t *testing.T) {
+	f := auBox("sha256:new")
+	u, _ := newTestUpdater(t, f, `{}`, autoupdate.State{}, nil)
+	got := u.check()
+	if got.result != autoupdate.ResultSuspended || !u.st.Suspended {
+		t.Fatalf("result %v, suspended %v; want suspended", got.result, u.st.Suspended)
+	}
+	if last := f.calls[len(f.calls)-1]; last != "<health rollback>" {
+		t.Errorf("calls after the failed rollback check, last %q", last)
+	}
+}
+
+// T11 (D19, M24): image cleanup after every run that pulled, never after a
+// stage-1 skip; snapshot retention after a successful update only.
+func TestCleanupCallSites(t *testing.T) {
+	cases := []struct {
+		name      string
+		candidate string
+		cfg       string
+		st        autoupdate.State
+		precheck  bool
+		healthy   map[healthPurpose]bool
+		result    autoupdate.Result
+		cleanup   bool
+	}{
+		{"up to date", "sha256:old", `{}`, autoupdate.State{}, true, allHealthy, autoupdate.ResultUpToDate, true},
+		{"bad candidate", "sha256:new", `{}`, autoupdate.State{Bad: &autoupdate.BadDigest{Digest: "sha256:new"}}, true, allHealthy, autoupdate.ResultSkipped, true},
+		{"pre-check fails", "sha256:new", `{}`, autoupdate.State{}, false, allHealthy, autoupdate.ResultSkipped, true},
+		{"updated", "sha256:new", `{}`, autoupdate.State{}, true, allHealthy, autoupdate.ResultUpdated, true},
+		{"rolled back", "sha256:new", `{}`, autoupdate.State{}, true, map[healthPurpose]bool{healthRollback: true}, autoupdate.ResultRolledBack, true},
+		{"user pin (stage 1)", "sha256:new", `{"image":{"digest":"sha256:user"}}`, autoupdate.State{}, true, allHealthy, autoupdate.ResultSkipped, false},
+	}
+	for _, tc := range cases {
+		f := auBox(tc.candidate)
+		u, _ := newTestUpdater(t, f, tc.cfg, tc.st, tc.healthy)
+		pre := tc.precheck
+		u.precheck = func() bool { return pre }
+		got := u.check()
+		if got.result != tc.result {
+			t.Errorf("%s: result %v %q, want %v", tc.name, got.result, got.message, tc.result)
+			continue
+		}
+		listed := f.count(keyImagesHA) > 0
+		if listed != tc.cleanup {
+			t.Errorf("%s: image cleanup ran = %v, want %v", tc.name, listed, tc.cleanup)
+		}
+		if tc.cleanup && f.count("image rm sha256:img-ancient") != 1 {
+			t.Errorf("%s: the image outside {running, candidate, previous} was not removed", tc.name)
+		}
+		if f.count("image rm sha256:img-old") != 0 && tc.result != autoupdate.ResultUpdated {
+			t.Errorf("%s: removed the running image", tc.name)
+		}
+		if !tc.cleanup && f.count("pull ") != 0 {
+			t.Errorf("%s: pulled after a stage-1 skip", tc.name)
+		}
+	}
+}
+
+// T11 (D18): after a successful update, auto-update-* beyond keep are
+// deleted; manual-*, pre-update-* and partials stay.
+func TestUpdatePrunesSnapshots(t *testing.T) {
+	f := auBox("sha256:new")
+	f.outputs[strings.Join(backup.ListArgs(haRegistry+":stable"), " ")] = strings.Join([]string{
+		"auto-update-20261201-030000.tar.gz", "auto-update-20261201-030000.image",
+		"auto-update-20261205-030000.tar.gz", "auto-update-20261205-030000.image",
+		"auto-update-20261210-030000.tar.gz", "auto-update-20261210-030000.image",
+		snapName + ".tar.gz", snapName + ".image",
+		"manual-20261101-120000.tar.gz", "pre-update-20261102-120000.tar.gz",
+	}, "\n")
+	u, _ := newTestUpdater(t, f, `{}`, autoupdate.State{}, allHealthy)
+	if got := u.check(); got.result != autoupdate.ResultUpdated {
+		t.Fatalf("result %v", got.result)
+	}
+	want := strings.Join(backup.DeleteArgs(haRegistry+":stable", []string{"auto-update-20261201-030000.tar.gz", "auto-update-20261201-030000.image"}), " ")
+	if f.count(want) != 1 {
+		t.Errorf("want exactly the oldest auto-update snapshot deleted; calls:\n%s", strings.Join(f.calls, "\n"))
+	}
+}
+
+// T16 (D7): --assume-running changes only decide's running digest: the
+// snapshot and the rollback pin use the real one.
+func TestAssumeRunning(t *testing.T) {
+	f := auBox("sha256:old") // stable == running: up to date without the flag
+	u, _ := newTestUpdater(t, f, `{}`, autoupdate.State{}, map[healthPurpose]bool{healthRollback: true})
+	u.opts = runOpts{AssumeRunning: "sha256:0000000000000000000000000000000000000000000000000000000000000000"}
+	got := u.check()
+	if got.result != autoupdate.ResultRolledBack {
+		t.Fatalf("result %v %q, want the update path (rolled back here)", got.result, got.message)
+	}
+	if !strings.Contains(f.calls[indexOfCall(f.calls, prefixSnap)], `"sha256:old"`) || u.st.AutoPin != "sha256:old" {
+		t.Errorf("snapshot/pin must use the real running digest sha256:old; autoPin %q", u.st.AutoPin)
+	}
+}
+
+// T16 (D7): --simulate-unhealthy fails only the post-update check: the
+// pre-check runs, and the rollback is checked for real.
+func TestSimulateUnhealthy(t *testing.T) {
+	f := auBox("sha256:new")
+	u, _ := newTestUpdater(t, f, `{}`, autoupdate.State{}, allHealthy)
+	u.opts = runOpts{SimulateUnhealthy: true}
+	got := u.check()
+	if got.result != autoupdate.ResultRolledBack {
+		t.Fatalf("result %v %q, want rolled back", got.result, got.message)
+	}
+	if f.count("<precheck>") != 1 || f.count("<health update>") != 0 || f.count("<health rollback>") != 1 {
+		t.Errorf("precheck %d, update check %d, rollback check %d; want 1, 0 (simulated), 1",
+			f.count("<precheck>"), f.count("<health update>"), f.count("<health rollback>"))
+	}
+}

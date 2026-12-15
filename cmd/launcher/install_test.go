@@ -125,11 +125,16 @@ type fakeRunner struct {
 	// W-18: Stream fails for a call starting with a key; CombinedOutput answers.
 	streamErrs map[string]error
 	combined   map[string]string
+	hook       func(f *fakeRunner, call string) // after each recorded call (W-18: state that changes)
+	failOnce   map[string]error                 // like streamErrs, for the first matching call only
 }
 
 func (f *fakeRunner) record(args []string) string {
 	k := strings.Join(args, " ")
 	f.calls = append(f.calls, k)
+	if f.hook != nil {
+		f.hook(f, k)
+	}
 	return k
 }
 func (f *fakeRunner) Output(args ...string) (string, error) {
@@ -140,6 +145,12 @@ func (f *fakeRunner) Stream(args ...string) error {
 	k := f.record(args)
 	for prefix, err := range f.streamErrs {
 		if strings.HasPrefix(k, prefix) {
+			return err
+		}
+	}
+	for prefix, err := range f.failOnce {
+		if strings.HasPrefix(k, prefix) {
+			delete(f.failOnce, prefix)
 			return err
 		}
 	}
