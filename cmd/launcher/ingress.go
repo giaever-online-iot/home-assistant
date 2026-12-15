@@ -9,6 +9,7 @@ import (
 	"github.com/giaever-online-iot/home-assistant/internal/docker"
 	"github.com/giaever-online-iot/home-assistant/internal/dockerargs"
 	"github.com/giaever-online-iot/home-assistant/internal/ingress"
+	"github.com/giaever-online-iot/home-assistant/internal/reconcile"
 )
 
 const (
@@ -43,8 +44,8 @@ func runIngress(cli *docker.Client, cfg config.Config, args []string, stdout, st
 			}
 			force = true
 		}
-		restarted, err := applyIngress(cli, cfg, force, stderr)
-		if err == nil && !restarted {
+		res, err := applyIngress(cli, cfg, force, haReconcile{Action: reconcile.ActionNone}, stderr)
+		if err == nil && res == ingressNone {
 			fmt.Fprintln(stdout, "ingress: panels unchanged; Home Assistant not restarted (use --force to restart anyway)")
 		}
 		return err
@@ -53,17 +54,18 @@ func runIngress(cli *docker.Client, cfg config.Config, args []string, stdout, st
 	}
 }
 
-// applyIngress lands the merged panel map in /config and restarts HA when
-// that is needed for it to take effect; restarted says whether it did. It
-// checks the hass_ingress install and mode first (W-12 D11, D12). force
-// (`ingress sync --force`) writes and restarts unconditionally; otherwise it
-// is change-driven (D6–D8), so a boot-time reconcile is a true no-op. Its
-// messages go to w. Callers treat auto-sync errors as warnings: panels are
-// cosmetic, containers are the substance.
-func applyIngress(cli *docker.Client, cfg config.Config, force bool, w io.Writer) (restarted bool, err error) {
+// applyIngress lands the merged panel map in /config and, when that is
+// needed for it to take effect, reloads or restarts HA (W-15 D8); the result
+// says which. It checks the hass_ingress install and mode first (W-12 D11,
+// D12). force (`ingress sync --force`) writes and restarts unconditionally;
+// otherwise it is change-driven (D6–D8), so a boot-time reconcile is a true
+// no-op. ha is HA's result from this reconcile (D8 row 2). Its messages go to
+// w. Callers treat auto-sync errors as warnings: panels are cosmetic,
+// containers are the substance.
+func applyIngress(cli *docker.Client, cfg config.Config, force bool, ha haReconcile, w io.Writer) (ingressResult, error) {
 	entries := ingress.MergedEntries(cfg)
 	if err := preflightContainer(cli, cfg); err != nil {
-		return false, err
+		return ingressNone, err
 	}
 	if len(entries) > 0 {
 		installed, err := cli.ExecCheck(dockerargs.ContainerName, "test", "-d", "/config/custom_components/ingress")
@@ -76,17 +78,16 @@ func applyIngress(cli *docker.Client, cfg config.Config, force bool, w io.Writer
 	}
 	restart, wrote, err := syncIngressFiles(cli, cfg, force, w)
 	if err != nil {
-		return false, err
+		return ingressNone, err
 	}
 	if !restart {
-		return false, nil
+		return ingressNone, nil
 	}
+	prefix := "Added the ingress include" // D8a: routed like a panel change
 	if wrote {
-		fmt.Fprintf(w, "Wrote %d ingress panel(s); restarting Home Assistant…\n", len(entries))
-	} else {
-		fmt.Fprintln(w, "Added the ingress include; restarting Home Assistant…")
+		prefix = fmt.Sprintf("Wrote %d ingress panel(s)", len(entries))
 	}
-	return true, cli.Restart(dockerargs.ContainerName)
+	return reloadOrRestart(cli, cfg, force, ha, len(entries), prefix, w)
 }
 
 // syncIngressFiles brings snap-ingress.yaml and configuration.yaml's include

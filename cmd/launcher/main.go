@@ -45,7 +45,7 @@ func snapConfigJSON() ([]byte, error) {
 	// configure hook and rolls back the whole install. Query each config namespace
 	// and tolerate "unset" so an unconfigured install resolves to all-defaults.
 	merged := map[string]json.RawMessage{}
-	for _, ns := range []string{"image", "docker", "ingress", "addons"} {
+	for _, ns := range []string{"image", "docker", "ingress", "addons", "ha-api"} {
 		out, err := exec.Command("snapctl", "get", "-d", ns).Output()
 		if err != nil {
 			continue // namespace not set on this install → defaults apply
@@ -207,7 +207,7 @@ func preflightContainer(cli *docker.Client, cfg config.Config) error {
 
 func main() {
 	if len(os.Args) < 2 {
-		fmt.Fprintln(os.Stderr, "usage: launcher <daemon|reconcile|update|backup|rollback|check-config|cli|install|ingress|validate|prune-config>")
+		fmt.Fprintln(os.Stderr, "usage: launcher <daemon|reconcile|update|backup|rollback|check-config|cli|install|ingress|api-token|validate|prune-config>")
 		os.Exit(2)
 	}
 	if err := run(os.Args[1]); err != nil {
@@ -220,6 +220,11 @@ func run(cmd string) error {
 	// "prune-config" works on the raw config document, not the parsed one.
 	if cmd == "prune-config" {
 		return runPruneConfig()
+	}
+	// "api-token" is root-only and docker-free; it reads snap config only
+	// for `check` (W-15 D2a, D5).
+	if cmd == "api-token" {
+		return runAPIToken(os.Args[2:], defaultAPITokenEnv())
 	}
 	cfg, err := loadConfig()
 	if err != nil {
@@ -327,7 +332,7 @@ func reconcileSet(cli *docker.Client, cfg config.Config, force bool) ([]reconcil
 	warnUncoveredVolumes(cli, cfg, results, os.Stderr)
 	// Panels are cosmetic, containers are the substance: ingress problems
 	// must never fail (or flap) the reconcile.
-	if _, err := applyIngress(cli, cfg, false, os.Stderr); err != nil {
+	if _, err := applyIngress(cli, cfg, false, haReconcileOf(results), os.Stderr); err != nil {
 		fmt.Fprintln(os.Stderr, "warning: ingress sync:", err)
 	}
 	return results, nil
