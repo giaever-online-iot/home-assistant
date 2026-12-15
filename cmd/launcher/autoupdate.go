@@ -81,6 +81,9 @@ type updater struct {
 	// could not re-pin: the daemon must not reconcile then (controller
 	// ruling Q1 A, B).
 	unsafe error
+	// failed is set when the rollback path stopped: the daemon then
+	// neither creates nor starts HA (controller ruling Q1 D).
+	failed *rollbackFailure
 }
 
 // newUpdater wires the real probe, clock and snapctl.
@@ -335,32 +338,45 @@ func (u *updater) rollbackPath(reason string) (outcome, bool) {
 	// recovery must then find phase rolling-back.
 	u.progress("rolling back to %s: %s", rec.Old, reason)
 	if err := u.repin(); err != nil {
-		return u.rollbackFailed("pinning image.digest="+rec.Old, err), false
+		return u.rollbackFailed("pinning image.digest="+rec.Old, err, false), false
 	}
 	exists, err := u.cli.Exists(dockerargs.ContainerName)
 	if err != nil { // never restore /config under an HA that may still run (controller ruling Q1 C)
-		return u.rollbackFailed("checking for Home Assistant", err), false
+		return u.rollbackFailed("checking for Home Assistant", err, false), false
 	}
 	if exists {
 		if err := u.cli.Remove(dockerargs.ContainerName); err != nil {
-			return u.rollbackFailed("removing Home Assistant", err), false
+			return u.rollbackFailed("removing Home Assistant", err, false), false
 		}
 	}
 	oldImage := u.cfg.ImageRegistry + "@" + rec.Old
 	if err := u.cli.Run(backup.RestoreArgs(dockerargs.ConfigSource(u.cfg), oldImage, rec.Snapshot)); err != nil {
-		return u.rollbackFailed("restoring "+rec.Snapshot, err), false
+		return u.rollbackFailed("restoring "+rec.Snapshot, err, true), false
 	}
 	if _, err := u.recreateHA(false); err != nil {
-		return u.rollbackFailed("creating Home Assistant from "+oldImage, err), false
+		return u.rollbackFailed("creating Home Assistant from "+oldImage, err, true), false
 	}
 	u.setPhase(autoupdate.PhaseRollbackChecking)
 	return outcome{}, true
 }
 
 // rollbackFailed leaves the phase at rolling-back: the daemon or the next
-// tick redoes the (idempotent) rollback path (D13).
-func (u *updater) rollbackFailed(step string, err error) outcome {
+// tick redoes the (idempotent) rollback path (D13). removed: HA was
+// already removed, so it is not running until the rollback completes. The
+// daemon then holds HA back (controller ruling Q1 D).
+func (u *updater) rollbackFailed(step string, err error, removed bool) outcome {
+	u.failed = &rollbackFailure{step: step, err: err, removed: removed}
+	if removed {
+		return outcome{autoupdate.ResultTransient, fmt.Sprintf("rollback: %s failed (%v); Home Assistant is not running until the rollback completes: the next tick retries it, or run: sudo home-assistant.rollback", step, err)}
+	}
 	return outcome{autoupdate.ResultTransient, fmt.Sprintf("rollback: %s failed (%v); the rollback is retried by the daemon or the next tick", step, err)}
+}
+
+// rollbackFailure is where the rollback path stopped.
+type rollbackFailure struct {
+	step    string
+	err     error
+	removed bool
 }
 
 // afterRollbackCheck is the post-rollback health check (never simulated):

@@ -344,3 +344,16 @@ func TestTickCheckDockerErrorIsTransient(t *testing.T) {
 		}
 	}
 }
+
+// Controller ruling Q1 D (D20): while a rollback is unfinished, status says
+// HA is not started until it completes, and both ways it completes.
+func TestStatusLinesRollingBack(t *testing.T) {
+	want := "Home Assistant is not started until the rollback completes; the hourly tick retries it, or run: `sudo home-assistant.rollback`"
+	got := strings.Join(statusLines(mustParse(t, `{}`), inPhase(autoupdate.PhaseRollingBack, recRun), "", outWindow), "\n")
+	if !strings.Contains(got, want) {
+		t.Errorf("status lacks %q:\n%s", want, got)
+	}
+	if got := strings.Join(statusLines(mustParse(t, `{}`), inPhase(autoupdate.PhaseRollbackChecking, recRun), "", outWindow), "\n"); strings.Contains(got, "until the rollback completes") {
+		t.Errorf("the rolling-back line shows in phase rollback-checking:\n%s", got)
+	}
+}

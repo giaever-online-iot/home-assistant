@@ -301,12 +301,14 @@ func runValidate(cfg config.Config) error {
 // even attempted; per-container outcomes are otherwise returned in results
 // for the caller to interpret (CLI: join into one error; daemon: HA-only).
 func reconcileSet(cli *docker.Client, cfg config.Config, force bool) ([]reconcile.Result, error) {
-	return reconcileSetWith(cli, cfg, force, false)
+	return reconcileSetWith(cli, cfg, force, false, false)
 }
 
 // reconcileSetWith is reconcileSet with HA's NoPullIfPresent (W-18 D26):
-// the daemon sets it while an auto-update run is unfinished.
-func reconcileSetWith(cli *docker.Client, cfg config.Config, force, haNoPull bool) ([]reconcile.Result, error) {
+// the daemon sets it while an auto-update run is unfinished. withoutHA
+// reconciles the add-ons only: the daemon after a failed rollback path
+// neither creates nor starts HA (W-18 controller ruling Q1 D).
+func reconcileSetWith(cli *docker.Client, cfg config.Config, force, haNoPull, withoutHA bool) ([]reconcile.Result, error) {
 	warnings, err := cfg.Validate()
 	for _, w := range warnings {
 		fmt.Fprintln(os.Stderr, "warning:", w)
@@ -322,6 +324,9 @@ func reconcileSetWith(cli *docker.Client, cfg config.Config, force, haNoPull boo
 		}
 	}
 	specs := buildContainerSpecs(cfg)
+	if withoutHA {
+		specs = specs[1:] // HA is always first
+	}
 	// D4: on a recreate, HA's replacement boots with the final ingress files,
 	// so a config change costs one HA start instead of a start and a restart.
 	for i := range specs {
@@ -339,6 +344,9 @@ func reconcileSetWith(cli *docker.Client, cfg config.Config, force, haNoPull boo
 		fmt.Printf("reconcile %s: %s\n", r.Name, r.Action)
 	}
 	warnUncoveredVolumes(cli, cfg, results, os.Stderr)
+	if withoutHA {
+		return results, nil // no HA to sync panels into
+	}
 	// Panels are cosmetic, containers are the substance: ingress problems
 	// must never fail (or flap) the reconcile.
 	if _, err := applyIngress(cli, cfg, false, os.Stderr); err != nil {
@@ -500,9 +508,15 @@ type daemonDeps struct {
 	acquire    func() (release func(), err error)
 	loadConfig func() (config.Config, error)
 	prepare    func(cfg config.Config) (config.Config, bool, error) // docker check + D13 recovery
-	reconcile  func(cfg config.Config, haNoPull bool) error
+	reconcile  func(cfg config.Config, haNoPull, withoutHA bool) error
 	follow     func() error
+	wait       func() error // instead of follow while HA is held back (errHAHeld)
 }
+
+// errHAHeld is prepare's answer when the rollback path failed: HA stays
+// absent until the rollback completes, so the daemon reconciles the add-ons
+// only and waits instead of following HA's logs (controller ruling Q1 D).
+var errHAHeld = errors.New("Home Assistant is held back until the rollback completes")
 
 // daemonSequence takes the lock (blocking) before it loads the config, so
 // it reconciles against a digest a rollback just pinned; it releases the
@@ -524,15 +538,40 @@ func daemonSequence(d daemonDeps) error {
 		return err
 	}
 	cfg, noPull, err := d.prepare(cfg)
-	if err != nil {
+	held := errors.Is(err, errHAHeld)
+	if err != nil && !held {
 		return err // no reconcile; systemd restarts the daemon (restart-delay)
 	}
-	if err := d.reconcile(cfg, noPull); err != nil {
-		return err
+	if err := d.reconcile(cfg, noPull, held); err != nil {
+		if !held {
+			return err
+		}
+		// An add-on problem must not restart the daemon into the restore again.
+		fmt.Fprintln(os.Stderr, "warning: reconcile:", err)
 	}
 	release()
 	released = true
+	if held {
+		return d.wait()
+	}
 	return d.follow()
+}
+
+// rollbackPollInterval is how often the held-back daemon reads the state.
+const rollbackPollInterval = 60 * time.Second
+
+// waitForRollback polls the state file until the phase is no longer
+// rolling-back (the hourly tick or a manual rollback finished it), then
+// returns, so systemd restarts the daemon into its normal start. It never
+// redoes the restore itself; an unreadable state file keeps it waiting.
+// SIGTERM ends it (Go's default). Controller ruling Q1 D.
+func waitForRollback(statePath string, sleep func()) error {
+	for {
+		sleep()
+		if st, err := autoupdate.Load(statePath); err == nil && st.Phase != autoupdate.PhaseRollingBack {
+			return nil
+		}
+	}
 }
 
 // runDaemon must not crash-loop over a broken add-on: only a fatal reconcile
@@ -555,8 +594,8 @@ func runDaemon() error {
 			cli = docker.New(dockerBin())
 			return daemonRecover(cli, cfg, execSnapctl{}, autoUpdateStatePath(), os.Stdout)
 		},
-		reconcile: func(cfg config.Config, haNoPull bool) error {
-			results, err := reconcileSetWith(cli, cfg, false, haNoPull)
+		reconcile: func(cfg config.Config, haNoPull, withoutHA bool) error {
+			results, err := reconcileSetWith(cli, cfg, false, haNoPull, withoutHA)
 			if err != nil {
 				return err
 			}
@@ -583,6 +622,9 @@ func runDaemon() error {
 				os.Exit(0)
 			}()
 			return followHALogs(cli, cursor, daemonStart, time.Now)
+		},
+		wait: func() error {
+			return waitForRollback(autoUpdateStatePath(), func() { time.Sleep(rollbackPollInterval) })
 		},
 	})
 }

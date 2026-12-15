@@ -122,7 +122,7 @@ func daemonStart(t *testing.T, f *fakeRunner, path string, cfg config.Config) co
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := reconcileSetWith(cli, cfg, false, noPull); err != nil {
+	if _, err := reconcileSetWith(cli, cfg, false, noPull, false); err != nil {
 		t.Fatal(err)
 	}
 	return cfg
@@ -157,26 +157,94 @@ func TestDaemonRecoveryRollsBackWithoutPull(t *testing.T) {
 	}
 }
 
-// T10a (D26, M15b): the daemon's own reconcile creates HA without a pull.
-// The restore fails once, so the rollback path stops with HA removed; the
-// daemon's start reconcile must then create HA from the local
-// registry@old, not pull it (the registry may be what is broken).
-func TestDaemonReconcileCreatesWithoutPull(t *testing.T) {
-	f, path, cfg := daemonBox(t, inPhase(autoupdate.PhaseRollingBack, recRun), "candidate", `{}`)
+// T10a (D26, M15b), changed by controller ruling Q1 D (D13: the daemon
+// only makes the box safe, "whole config"): the restore fails, so the
+// rollback path stops with HA removed and /config possibly incomplete. The
+// daemon must then neither create nor start HA (and never pull); it
+// reconciles the add-ons only, prints one auto-update: line naming why and
+// both fixes, records it as the last run, releases the lock and waits for
+// the phase to leave rolling-back instead of re-running the restore.
+func TestDaemonHoldsHAAfterAFailedRollback(t *testing.T) {
+	f, path, cfg := daemonBox(t, inPhase(autoupdate.PhaseRollingBack, recRun), "candidate", withAddon)
 	restore := strings.Join(backup.RestoreArgs("homeassistant-config", haRegistry+"@sha256:old", snapName), " ")
-	f.failOnce = map[string]error{restore: errors.New("no space left on device")}
-	daemonStart(t, f, path, cfg)
-	if n := f.count(prefixRunHA); n != 1 {
-		t.Fatalf("HA created %d times, want once by the daemon's reconcile; calls:\n%s", n, strings.Join(f.calls, "\n"))
+	f.streamErrs = map[string]error{restore: errors.New("no space left on device")}
+	cli := docker.NewWithRunner(f)
+	var out bytes.Buffer
+	var order []string
+	polls := 0
+	var atFirstPoll autoupdate.State
+	err := daemonSequence(daemonDeps{
+		acquire:    func() (func(), error) { return func() { order = append(order, "release") }, nil },
+		loadConfig: func() (config.Config, error) { return cfg, nil },
+		prepare: func(c config.Config) (config.Config, bool, error) {
+			return daemonRecover(cli, c, fakeSnapctl{f}, path, &out)
+		},
+		reconcile: func(c config.Config, noPull, withoutHA bool) error {
+			order = append(order, "reconcile")
+			_, err := reconcileSetWith(cli, c, false, noPull, withoutHA)
+			return err
+		},
+		follow: func() error { order = append(order, "follow"); return nil },
+		wait: func() error {
+			order = append(order, "wait")
+			return waitForRollback(path, func() {
+				polls++
+				if polls == 1 {
+					atFirstPoll, _ = autoupdate.Load(path)
+				}
+				if polls == 2 { // the tick finished the rollback meanwhile
+					_ = autoupdate.Save(path, autoupdate.State{})
+				}
+			})
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
 	}
-	if run := f.calls[indexOfCall(f.calls, prefixRunHA)]; !strings.HasSuffix(run, haRegistry+"@sha256:old") {
-		t.Errorf("HA created from %q, want registry@sha256:old", run)
+	if got := strings.Join(order, ","); got != "reconcile,release,wait" || polls != 2 {
+		t.Errorf("order %s, polls %d; want reconcile,release,wait and 2 polls", got, polls)
 	}
-	if f.count("pull ") != 0 {
-		t.Errorf("the daemon's reconcile pulled; calls:\n%s", strings.Join(f.calls, "\n"))
+	for _, c := range []string{prefixRunHA, keyStartHA, "pull " + haRegistry} { // the add-on's own create pulls its image
+		if n := f.count(c); n != 0 {
+			t.Errorf("%q called %d times, want 0; calls:\n%s", c, n, strings.Join(f.calls, "\n"))
+		}
 	}
-	if st, _ := autoupdate.Load(path); st.Phase != autoupdate.PhaseRollingBack {
-		t.Errorf("phase %q, want rolling-back (the tick redoes the rollback)", st.Phase)
+	if f.count("run -d --name ha-addon-nodered ") != 1 {
+		t.Errorf("the add-on was not reconciled; calls:\n%s", strings.Join(f.calls, "\n"))
+	}
+	var lines []string
+	for _, l := range strings.Split(out.String(), "\n") {
+		if strings.HasPrefix(l, "auto-update: ") {
+			lines = append(lines, l)
+		}
+	}
+	if len(lines) != 1 {
+		t.Fatalf("auto-update: lines %q, want exactly one", lines)
+	}
+	t.Logf("journal: %s", lines[0])
+	for _, want := range []string{"Home Assistant was not started", "sha256:old", "restoring " + snapName, "no space left on device", "/config may be incomplete", "hourly auto-update tick", "sudo home-assistant.rollback"} {
+		if !strings.Contains(lines[0], want) {
+			t.Errorf("the line lacks %q: %s", want, lines[0])
+		}
+	}
+	lr := atFirstPoll.LastRun
+	if atFirstPoll.Phase != autoupdate.PhaseRollingBack || lr == nil || lr.Result != autoupdate.ResultTransient || "auto-update: "+lr.Message != lines[0] {
+		t.Errorf("state while waiting %+v, last run %+v; want rolling-back and the line as a transient last run", atFirstPoll, lr)
+	}
+}
+
+// Controller ruling Q1 D: the tick's failed rollback after HA was removed
+// says HA is not running and names the manual fix.
+func TestTickRollbackFailureAfterTheRemoveNamesTheFix(t *testing.T) {
+	f := auBox("sha256:new")
+	f.streamErrs = map[string]error{strings.Join(backup.RestoreArgs("homeassistant-config", haRegistry+"@sha256:old", snapName), " "): errors.New("no space left on device")}
+	u, _ := newTestUpdater(t, f, `{}`, inPhase(autoupdate.PhaseRollingBack, recRun), allHealthy)
+	got := u.recover(actorTick)
+	if got.result != autoupdate.ResultTransient || !strings.Contains(got.message, "Home Assistant is not running") || !strings.Contains(got.message, "sudo home-assistant.rollback") {
+		t.Errorf("result %v %q, want transient naming HA not running and sudo home-assistant.rollback", got.result, got.message)
+	}
+	if u.st.Phase != autoupdate.PhaseRollingBack {
+		t.Errorf("phase %q, want rolling-back", u.st.Phase)
 	}
 }
 
@@ -227,7 +295,7 @@ func TestDaemonLockOrder(t *testing.T) {
 		acquire:    func() (func(), error) { step("acquire"); return func() { step("release") }, nil },
 		loadConfig: func() (config.Config, error) { step("load"); return config.Config{}, nil },
 		prepare:    func(c config.Config) (config.Config, bool, error) { step("prepare"); return c, false, nil },
-		reconcile:  func(config.Config, bool) error { step("reconcile"); return nil },
+		reconcile:  func(config.Config, bool, bool) error { step("reconcile"); return nil },
 		follow:     func() error { step("follow"); return nil },
 	})
 	if err != nil {
@@ -246,7 +314,7 @@ func TestDaemonReleasesOnError(t *testing.T) {
 		acquire:    func() (func(), error) { return func() { released = true }, nil },
 		loadConfig: func() (config.Config, error) { return config.Config{}, nil },
 		prepare:    func(c config.Config) (config.Config, bool, error) { return c, false, nil },
-		reconcile:  func(config.Config, bool) error { return errors.New("HA failed") },
+		reconcile:  func(config.Config, bool, bool) error { return errors.New("HA failed") },
 		follow:     func() error { t.Error("followed logs after a failed reconcile"); return nil },
 	})
 	if !released {
@@ -319,7 +387,7 @@ func TestDaemonDockerErrorDoesNotReconcile(t *testing.T) {
 			prepare: func(c config.Config) (config.Config, bool, error) {
 				return daemonRecover(docker.NewWithRunner(f), c, fakeSnapctl{f}, path, &bytes.Buffer{})
 			},
-			reconcile: func(config.Config, bool) error { reconciled = true; return nil },
+			reconcile: func(config.Config, bool, bool) error { reconciled = true; return nil },
 			follow:    func() error { t.Errorf("%s: followed logs", tc.phase); return nil },
 		})
 		if err == nil || reconciled || !released {
@@ -360,7 +428,7 @@ func TestRecoveryPinFailureKeepsThePhase(t *testing.T) {
 		prepare: func(c config.Config) (config.Config, bool, error) {
 			return daemonRecover(docker.NewWithRunner(f), c, fakeSnapctl{f}, path, &bytes.Buffer{})
 		},
-		reconcile: func(config.Config, bool) error { reconciled = true; return nil },
+		reconcile: func(config.Config, bool, bool) error { reconciled = true; return nil },
 		follow:    func() error { return nil },
 	})
 	if err == nil || reconciled {

@@ -136,6 +136,19 @@ func daemonRecover(cli *docker.Client, cfg config.Config, sc snapctler, statePat
 	if u.unsafe != nil {
 		return cfg, false, fmt.Errorf("auto-update: %s", o.message)
 	}
+	if f := u.failed; f != nil {
+		// The one line for the journal and for status's "last run:".
+		why := ""
+		if f.removed {
+			why = ", so /config may be incomplete"
+		}
+		msg := fmt.Sprintf("Home Assistant was not started: the rollback to %s failed at %s (%v)%s; the hourly auto-update tick retries the rollback, or run: sudo home-assistant.rollback",
+			u.st.Run.Old, f.step, f.err, why)
+		u.st.LastRun = &autoupdate.LastRun{At: u.now(), Result: autoupdate.ResultTransient, Message: msg}
+		u.save()
+		fmt.Fprintln(out, "auto-update: "+msg)
+		return u.cfg, true, errHAHeld
+	}
 	if o.message != "" {
 		u.progress("daemon: %s", o.message)
 	}

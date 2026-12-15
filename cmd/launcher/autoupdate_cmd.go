@@ -232,6 +232,9 @@ func statusLines(cfg config.Config, st autoupdate.State, running string, now tim
 	if !st.Idle() && st.Run != nil {
 		lines = append(lines, fmt.Sprintf("phase: %s (snapshot %s, old %s, candidate %s)", st.Phase, st.Run.Snapshot, st.Run.Old, st.Run.Candidate))
 	}
+	if st.Phase == autoupdate.PhaseRollingBack {
+		lines = append(lines, "Home Assistant is not started until the rollback completes; the hourly tick retries it, or run: `sudo home-assistant.rollback`")
+	}
 	if st.Bad != nil {
 		lines = append(lines, fmt.Sprintf("bad: %s failed on %s", st.Bad.Digest, st.Bad.At.In(loc).Format("2006-01-02")))
 	}
